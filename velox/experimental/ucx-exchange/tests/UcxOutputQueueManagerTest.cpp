@@ -29,6 +29,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <thread>
 #include <type_traits>
 #include <vector>
 #include "velox/common/base/tests/GTestUtils.h"
@@ -792,8 +793,8 @@ TEST_F(UcxOutputQueueManagerTest, queueHandleDoesNotFollowReusedTaskId) {
 }
 
 // A Removed output queue lives as long as its Task, so that a consumer that
-// connects late still finds the removal. The next removal after the Task is
-// destroyed erases it.
+// connects late still finds the removal. The next initializeTask() after the
+// Task is destroyed erases it.
 TEST_F(UcxOutputQueueManagerTest, removedTaskRecordLivesAsLongAsItsTask) {
   const std::string taskId = "recordedWhileTaskLives";
   queueManager_ = std::make_shared<UcxOutputQueueManager>();
@@ -811,7 +812,17 @@ TEST_F(UcxOutputQueueManagerTest, removedTaskRecordLivesAsLongAsItsTask) {
   std::weak_ptr<Task> weakTask = task;
   task.reset();
   ASSERT_TRUE(weakTask.expired());
+  // A removal does not erase it; an initializeTask() does.
   queueManager_->removeTask("removalAfterTaskDestroyed");
+  EXPECT_EQ(
+      queueManager_->bindReader(taskId, 0, /*onReleased=*/nullptr),
+      outputQueue);
+  queueManager_->releaseReader(outputQueue, 0);
+  auto other = initializeTask(
+      "initializationAfterTaskDestroyed",
+      /*numDestinations=*/1,
+      /*numDrivers=*/1,
+      /*cleanup=*/false);
 
   // A consumer that arrives now is treated like one of a task not created yet.
   auto lateOutputQueue =
@@ -828,8 +839,9 @@ TEST_F(UcxOutputQueueManagerTest, removedTaskRecordLivesAsLongAsItsTask) {
 }
 
 // The cancellation of a removed task in IntraNodeTransferRegistry lives as long
-// as its Removed output queue, so that the registry keeps no record per removed
-// task for the life of the worker.
+// as its Removed output queue, which the next initializeTask() drops once its
+// Task is gone, so that the registry keeps no record per removed task for the
+// life of the worker.
 TEST_F(UcxOutputQueueManagerTest, removedTaskRecordLeavesIntraNodeRegistry) {
   const std::string taskId = "removedIntraNodeRecord";
   queueManager_ = std::make_shared<UcxOutputQueueManager>();
@@ -853,7 +865,14 @@ TEST_F(UcxOutputQueueManagerTest, removedTaskRecordLeavesIntraNodeRegistry) {
   std::weak_ptr<Task> weakTask = task;
   task.reset();
   ASSERT_TRUE(weakTask.expired());
+  // A removal does not drop the record; the next initializeTask() does.
   queueManager_->removeTask("removalAfterIntraNodeTaskDestroyed");
+  EXPECT_TRUE(registry->poll(key).has_value());
+  auto other = initializeTask(
+      "initializationAfterIntraNodeTaskDestroyed",
+      /*numDestinations=*/1,
+      /*numDrivers=*/1,
+      /*cleanup=*/false);
 
   EXPECT_FALSE(registry->poll(key).has_value());
   EXPECT_FALSE(registry
@@ -882,7 +901,11 @@ TEST_F(UcxOutputQueueManagerTest, boundReaderKeepsRemovedOutputQueue) {
   std::weak_ptr<Task> weakTask = task;
   task.reset();
   ASSERT_TRUE(weakTask.expired());
-  queueManager_->removeTask("removalAfterTaskDestroyed");
+  auto other = initializeTask(
+      "initializationAfterTaskDestroyed",
+      /*numDestinations=*/1,
+      /*numDrivers=*/1,
+      /*cleanup=*/false);
 
   auto sameOutputQueue =
       queueManager_->bindReader(taskId, 0, /*onReleased=*/nullptr);
@@ -896,6 +919,141 @@ TEST_F(UcxOutputQueueManagerTest, boundReaderKeepsRemovedOutputQueue) {
         std::string{"removalAfterTaskDestroyed"}}) {
     IntraNodeTransferRegistry::getInstance()->clearCancelledTask(removedTaskId);
   }
+}
+
+namespace {
+// A manager that sweeps a Pending output queue 50 ms after its creation.
+std::shared_ptr<UcxOutputQueueManager> makeShortTimeoutManager() {
+  return std::make_shared<UcxOutputQueueManager>(std::chrono::milliseconds{50});
+}
+
+// Leaves a Pending output queue with a Released destination and no bound
+// server, which releaseReader() keeps.
+void leaveReleasedPendingOutputQueue(
+    UcxOutputQueueManager& manager,
+    const std::string& taskId) {
+  auto reader = manager.bindReader(taskId, 0, /*onReleased=*/nullptr);
+  manager.consumerGone(taskId, 0);
+  manager.releaseReader(reader, 0);
+}
+} // namespace
+
+// The sweep of initializeTask() drops a Pending output queue that no server
+// waits on and that was created more than the timeout ago.
+TEST_F(UcxOutputQueueManagerTest, sweepDropsStalePendingQueue) {
+  const std::string taskId = "stalePendingQueue";
+  queueManager_ = makeShortTimeoutManager();
+  leaveReleasedPendingOutputQueue(*queueManager_, taskId);
+  ASSERT_TRUE(queueManager_->stats(taskId).has_value());
+
+  std::this_thread::sleep_for(std::chrono::milliseconds{100});
+  auto other = initializeTask(
+      "sweepTriggerOfStalePending",
+      /*numDestinations=*/1,
+      /*numDrivers=*/1,
+      /*cleanup=*/false);
+  EXPECT_EQ(queueManager_->stats(taskId), std::nullopt);
+  EXPECT_TRUE(queueManager_->stats("sweepTriggerOfStalePending").has_value());
+}
+
+// A server that waits on a Pending output queue keeps it, however old.
+TEST_F(UcxOutputQueueManagerTest, sweepKeepsPendingQueueWithBoundServer) {
+  const std::string taskId = "pendingQueueWithWaitingServer";
+  queueManager_ = makeShortTimeoutManager();
+  auto reader = queueManager_->bindReader(taskId, 0, /*onReleased=*/nullptr);
+  bool receivedData{false};
+  reader->getData(0, receiveData(0, receivedData), /*intraNode=*/false);
+
+  std::this_thread::sleep_for(std::chrono::milliseconds{100});
+  auto other = initializeTask(
+      "sweepTriggerOfBoundServer",
+      /*numDestinations=*/1,
+      /*numDrivers=*/1,
+      /*cleanup=*/false);
+  ASSERT_TRUE(queueManager_->stats(taskId).has_value());
+
+  // The producer finds the waiting server when it initializes.
+  auto task = initializeTask(
+      taskId, /*numDestinations=*/1, /*numDrivers=*/1, /*cleanup=*/false);
+  enqueue(taskId, /*size=*/10);
+  EXPECT_TRUE(receivedData);
+  noMoreData(taskId);
+  fetchEndMarker(taskId, 0);
+  queueManager_->releaseReader(reader, 0);
+  queueManager_->removeTask(taskId);
+}
+
+// A Pending output queue younger than the timeout is kept.
+TEST_F(UcxOutputQueueManagerTest, sweepKeepsYoungPendingQueue) {
+  const std::string taskId = "youngPendingQueue";
+  // Far longer than the test, so that a stalled run cannot age the queue.
+  queueManager_ =
+      std::make_shared<UcxOutputQueueManager>(std::chrono::hours{1});
+  leaveReleasedPendingOutputQueue(*queueManager_, taskId);
+
+  auto other = initializeTask(
+      "sweepTriggerOfYoungPending",
+      /*numDestinations=*/1,
+      /*numDrivers=*/1,
+      /*cleanup=*/false);
+  EXPECT_TRUE(queueManager_->stats(taskId).has_value());
+}
+
+// The producer task of a stale Pending output queue claims it: its Released
+// destination stays Released, so the producer finishes without its consumer.
+TEST_F(UcxOutputQueueManagerTest, initializeClaimsStalePendingQueue) {
+  const std::string taskId = "claimedStalePendingQueue";
+  queueManager_ = makeShortTimeoutManager();
+  auto reader = queueManager_->bindReader(taskId, 0, /*onReleased=*/nullptr);
+  queueManager_->consumerGone(taskId, 0);
+  queueManager_->releaseReader(reader, 0);
+  ASSERT_TRUE(queueManager_->stats(taskId).has_value());
+
+  std::this_thread::sleep_for(std::chrono::milliseconds{100});
+  auto task = initializeTask(
+      taskId, /*numDestinations=*/1, /*numDrivers=*/1, /*cleanup=*/false);
+  EXPECT_EQ(reader->state(), OutputQueueState::kActive);
+  EXPECT_EQ(reader->destinationState(0), DestinationState::kReleased);
+  noMoreData(taskId);
+  EXPECT_TRUE(queueManager_->isFinished(taskId));
+  EXPECT_EQ(task->state(), TaskState::kFinished);
+  queueManager_->removeTask(taskId);
+}
+
+// The sweep of initializeTask(), not removeTask(), drops a Removed output queue
+// whose Task is gone and that has no bound server, together with the task's
+// cancellation in IntraNodeTransferRegistry.
+TEST_F(UcxOutputQueueManagerTest, sweepDropsRemovedQueueOnInitialize) {
+  const std::string taskId = "removedQueueToSweep";
+  queueManager_ = std::make_shared<UcxOutputQueueManager>();
+  auto registry = IntraNodeTransferRegistry::getInstance();
+  const IntraNodeTransferKey key{
+      taskId, /*destination=*/0, /*sequenceNumber=*/0};
+  auto task = initializeTask(taskId, /*numDestinations=*/1, /*numDrivers=*/1);
+  task->requestAbort().wait();
+  queueManager_->removeTask(taskId);
+  std::weak_ptr<Task> weakTask = task;
+  task.reset();
+  ASSERT_TRUE(weakTask.expired());
+
+  // A removal does not sweep.
+  queueManager_->removeTask("removalDoesNotSweep");
+  EXPECT_TRUE(registry->poll(key).has_value());
+  auto removed = queueManager_->bindReader(taskId, 0, /*onReleased=*/nullptr);
+  EXPECT_EQ(removed->state(), OutputQueueState::kRemoved);
+  queueManager_->releaseReader(removed, 0);
+
+  auto other = initializeTask(
+      "sweepTriggerOfRemovedQueue",
+      /*numDestinations=*/1,
+      /*numDrivers=*/1,
+      /*cleanup=*/false);
+  EXPECT_FALSE(registry->poll(key).has_value());
+  auto late = queueManager_->bindReader(taskId, 0, /*onReleased=*/nullptr);
+  EXPECT_NE(late, removed);
+  EXPECT_EQ(late->state(), OutputQueueState::kPending);
+  queueManager_->releaseReader(late, 0);
+  registry->clearCancelledTask("removalDoesNotSweep");
 }
 
 // A Removed output queue outlives its removal while a server is bound to it or
@@ -998,7 +1156,11 @@ TEST_F(
   std::weak_ptr<Task> weakTask = task;
   task.reset();
   ASSERT_TRUE(weakTask.expired());
-  queueManager_->removeTask("removalAfterTaskDestroyed");
+  auto other = initializeTask(
+      "initializationAfterTaskDestroyed",
+      /*numDestinations=*/1,
+      /*numDrivers=*/1,
+      /*cleanup=*/false);
   auto lateOutputQueue =
       queueManager_->bindReader(taskId, 0, /*onReleased=*/nullptr);
   EXPECT_EQ(lateOutputQueue->state(), OutputQueueState::kPending);

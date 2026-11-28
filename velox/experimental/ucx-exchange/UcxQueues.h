@@ -18,6 +18,7 @@
 #include <cudf/contiguous_split.hpp>
 #include <folly/stop_watch.h>
 #include <atomic>
+#include <chrono>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -296,6 +297,12 @@ class UcxOutputQueue : public std::enable_shared_from_this<UcxOutputQueue> {
   /// reader is bound.
   bool isDroppable();
 
+  /// True if the output queue is Pending, has no bound server, and was created
+  /// more than 'timeout' before 'now'. Measured with steady_clock.
+  bool isStalePending(
+      std::chrono::steady_clock::time_point now,
+      std::chrono::milliseconds timeout);
+
   core::PartitionedOutputNode::Kind kind() const {
     return kind_;
   }
@@ -517,6 +524,9 @@ class UcxOutputQueue : public std::enable_shared_from_this<UcxOutputQueue> {
   bool hasReleasedDestinationLocked() const;
 
   const std::string taskId_;
+
+  // When the constructor ran, for the manager's sweep of Pending output queues.
+  const std::chrono::steady_clock::time_point createdAt_;
 
   // Written under mutex_. Read without it by the manager, which must not see
   // a Removed output queue.

@@ -43,29 +43,52 @@ void UcxOutputQueueManager::initializeTask(
   std::vector<UcxDataAvailable> notifications;
   // Destroyed after the manager's lock is released.
   std::shared_ptr<UcxOutputQueue> replacedOutputQueue;
-  outputQueues_.withLock([&](auto& outputQueues) {
-    auto& outputQueue = outputQueues[taskId];
-    if (outputQueue != nullptr &&
-        outputQueue->state() == OutputQueueState::kRemoved) {
-      // The ID is reused. Servers bound to the Removed output queue keep it.
-      replacedOutputQueue = std::move(outputQueue);
+  std::vector<std::shared_ptr<UcxOutputQueue>> droppedOutputQueues;
+  // Runs with no lock held, also if the initialization throws. A dropped
+  // Removed output queue had no bound server and its Task is gone, so no server
+  // publishes for it any more. Its cancellation goes with it, so that the
+  // registry keeps no record per removed task for the life of the worker. A
+  // source that has not yet read the cancellation is closed by its consumer's
+  // abort. A dropped Pending output queue has no cancellation.
+  const auto clearDroppedCancellations = [&] {
+    auto registry = IntraNodeTransferRegistry::getInstance();
+    for (const auto& dropped : droppedOutputQueues) {
+      if (dropped->state() == OutputQueueState::kRemoved) {
+        registry->clearCancelledTask(dropped->taskId());
+      }
     }
-    if (outputQueue == nullptr) {
-      outputQueue = std::make_shared<UcxOutputQueue>(taskId);
-    }
-    bool initialized{false};
-    try {
-      initialized = outputQueue->initialize(
-          task, numDestinations, numDrivers, kind, notifications);
-    } catch (...) {
-      outputQueue->recordFailedInitialization(task);
-      throw;
-    }
-    if (!initialized) {
-      VELOX_FAIL(
-          "Registering a cudf output queue for pre-existing taskId {}", taskId);
-    }
-  });
+  };
+  try {
+    outputQueues_.withLock([&](auto& outputQueues) {
+      sweepLocked(outputQueues, taskId, droppedOutputQueues);
+      auto& outputQueue = outputQueues[taskId];
+      if (outputQueue != nullptr &&
+          outputQueue->state() == OutputQueueState::kRemoved) {
+        // The ID is reused. Servers bound to the Removed output queue keep it.
+        replacedOutputQueue = std::move(outputQueue);
+      }
+      if (outputQueue == nullptr) {
+        outputQueue = std::make_shared<UcxOutputQueue>(taskId);
+      }
+      bool initialized{false};
+      try {
+        initialized = outputQueue->initialize(
+            task, numDestinations, numDrivers, kind, notifications);
+      } catch (...) {
+        outputQueue->recordFailedInitialization(task);
+        throw;
+      }
+      if (!initialized) {
+        VELOX_FAIL(
+            "Registering a cudf output queue for pre-existing taskId {}",
+            taskId);
+      }
+    });
+  } catch (...) {
+    clearDroppedCancellations();
+    throw;
+  }
+  clearDroppedCancellations();
   // A reused task ID must not inherit the cancellation of its earlier task.
   IntraNodeTransferRegistry::getInstance()->clearCancelledTask(taskId);
   if (kind == core::PartitionedOutputNode::Kind::kPartitioned &&
@@ -225,31 +248,39 @@ std::string taskErrorMessage(const exec::Task& task) {
 }
 } // namespace
 
+void UcxOutputQueueManager::sweepLocked(
+    OutputQueueMap& outputQueues,
+    const std::string& initializingTaskId,
+    std::vector<std::shared_ptr<UcxOutputQueue>>& dropped) {
+  const auto now = std::chrono::steady_clock::now();
+  for (auto it = outputQueues.begin(); it != outputQueues.end();) {
+    // The lock-free state check first, so that live output queues are never
+    // locked here. The task being initialized claims its Pending output queue
+    // of any age.
+    const auto state = it->second->state();
+    if (it->first != initializingTaskId &&
+        ((state == OutputQueueState::kRemoved && it->second->isDroppable()) ||
+         (state == OutputQueueState::kPending &&
+          it->second->isStalePending(now, pendingTimeout_)))) {
+      dropped.push_back(std::move(it->second));
+      it = outputQueues.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  VLOG(2) << "[QUEUE-MGR] sweep for task=" << initializingTaskId
+          << " droppedOutputQueues=" << dropped.size();
+}
+
 void UcxOutputQueueManager::removeTask(const std::string& taskId) {
-  // Destroyed after the manager's lock is released.
-  std::vector<std::shared_ptr<UcxOutputQueue>> droppedOutputQueues;
   auto outputQueue = outputQueues_.withLock([&](auto& outputQueues) {
     auto& slot = outputQueues[taskId];
     if (slot == nullptr) {
       slot = std::make_shared<UcxOutputQueue>(taskId);
     }
-    auto removedOutputQueue = slot;
-    for (auto it = outputQueues.begin(); it != outputQueues.end();) {
-      // The lock-free state check first, so that live output queues are never
-      // locked here.
-      if (it->second != removedOutputQueue &&
-          it->second->state() == OutputQueueState::kRemoved &&
-          it->second->isDroppable()) {
-        droppedOutputQueues.push_back(std::move(it->second));
-        it = outputQueues.erase(it);
-      } else {
-        ++it;
-      }
-    }
-    return removedOutputQueue;
+    return slot;
   });
-  VLOG(2) << "[QUEUE-MGR] removeTask=" << taskId
-          << " droppedOutputQueues=" << droppedOutputQueues.size();
+  VLOG(2) << "[QUEUE-MGR] removeTask=" << taskId;
   // Read with no output queue lock held, since no Task method may run under
   // one. Task::terminate() sets the final state before it removes the task, so
   // the facts are final. They could race with an initialize() of a Pending
@@ -267,14 +298,6 @@ void UcxOutputQueueManager::removeTask(const std::string& taskId) {
   // outcome instead of spinning forever.
   auto registry = IntraNodeTransferRegistry::getInstance();
   registry->cancelTask(taskId, std::move(outcome));
-  // A dropped output queue had no bound reader and its Task is gone, so no
-  // server publishes for it any more. Its cancellation goes with it, so that
-  // the registry keeps no record per removed task for the life of the worker. A
-  // source that has not yet read the cancellation is closed by its consumer's
-  // abort.
-  for (const auto& droppedOutputQueue : droppedOutputQueues) {
-    registry->clearCancelledTask(droppedOutputQueue->taskId());
-  }
 }
 
 std::shared_ptr<UcxOutputQueue> UcxOutputQueueManager::getQueueIfExists(

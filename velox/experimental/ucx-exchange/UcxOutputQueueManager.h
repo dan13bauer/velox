@@ -18,6 +18,7 @@
 #include <cudf/contiguous_split.hpp>
 #include <velox/exec/OutputBufferManager.h>
 #include <velox/exec/Task.h>
+#include <chrono>
 #include <functional>
 #include <string_view>
 #include <unordered_map>
@@ -31,18 +32,32 @@ class UcxOutputQueueManager : public exec::OutputBufferManager {
   /// exchange servers.
   static const std::shared_ptr<UcxOutputQueueManager>& getInstanceRef();
 
+  /// How long a Pending output queue that no server waits on lives before the
+  /// sweep of initializeTask() drops it.
+  static constexpr std::chrono::milliseconds kPendingTimeout{60'000};
+
   // Public to match DefaultOutputBufferManager and support direct unit tests.
   // Production UcxPartitionedOutput operators require getInstanceRef().
-  UcxOutputQueueManager() = default;
+  UcxOutputQueueManager() : UcxOutputQueueManager(kPendingTimeout) {}
+
+  /// Creates a manager whose sweep drops Pending output queues older than
+  /// 'pendingTimeout'. Tests shorten it.
+  explicit UcxOutputQueueManager(std::chrono::milliseconds pendingTimeout)
+      : pendingTimeout_(pendingTimeout) {}
+
   // no copy constructor.
   UcxOutputQueueManager(const UcxOutputQueueManager&) = delete;
   // no copy assignment.
   UcxOutputQueueManager& operator=(const UcxOutputQueueManager&) = delete;
 
   /// @brief Initializes a task and creates the output queue associated with
-  /// it. Initializes the task's Pending output queue in place, or a new one if
-  /// the task ID is absent or Removed. If the initialization throws, the output
-  /// queue stays Pending and, once removed, lives as long as 'task'.
+  /// it. Initializes the task's Pending output queue in place, of any age, or a
+  /// new one if the task ID is absent or Removed. If the initialization throws,
+  /// the output queue stays Pending and, once removed, lives as long as 'task'.
+  /// First sweeps the output queues of other tasks: drops each Removed one
+  /// whose Task is gone and that has no bound server, together with the task's
+  /// cancellation in IntraNodeTransferRegistry, and each Pending one that has
+  /// no bound server and is older than the pending timeout.
   /// @param task The task.
   /// @param kind The output mode (partitioned, broadcast, etc.)
   /// @param numDestinations The number of destinations (partitions) of this
@@ -122,7 +137,9 @@ class UcxOutputQueueManager : public exec::OutputBufferManager {
   void consumerGone(std::string_view taskId, int destination);
 
   /// Unbinds a reader. Erases a Pending output queue that has no bound reader
-  /// left and no Released destination. Does not throw.
+  /// left and no Released destination. A Pending output queue that must stay
+  /// is dropped by a later sweep, once it has no bound reader and is older than
+  /// the pending timeout. Does not throw.
   void releaseReader(
       const std::shared_ptr<UcxOutputQueue>& outputQueue,
       int destination);
@@ -144,8 +161,8 @@ class UcxOutputQueueManager : public exec::OutputBufferManager {
   /// that a later reader finds the removal. Reads the task's final state and
   /// error and passes them to UcxOutputQueue::remove(), which decides every
   /// destination's end, and then cancels the task in IntraNodeTransferRegistry
-  /// with that outcome. Erases the other Removed output queues whose Task is
-  /// gone and that have no bound reader.
+  /// with that outcome. Erases no other output queue: the sweep of
+  /// initializeTask() does.
   void removeTask(const std::string& taskId) override;
 
   /// @brief Returns the queue statistics of the queue associated with the given
@@ -171,13 +188,27 @@ class UcxOutputQueueManager : public exec::OutputBufferManager {
   // Same as getQueueIfExists(), but throws if there is no such output queue.
   std::shared_ptr<UcxOutputQueue> getQueue(std::string_view taskId);
 
+  using OutputQueueMap =
+      std::unordered_map<std::string, std::shared_ptr<UcxOutputQueue>>;
+
+  // Erases from 'outputQueues' the Removed output queues whose Task is gone and
+  // that have no bound server, and the Pending ones with no bound server that
+  // are older than 'pendingTimeout_', except the output queue of
+  // 'initializingTaskId'. Moves them to 'dropped' for the caller to destroy
+  // after the manager's lock is released. Requires the manager's lock; checks
+  // the state lock-free first, so that live output queues are never locked.
+  void sweepLocked(
+      OutputQueueMap& outputQueues,
+      const std::string& initializingTaskId,
+      std::vector<std::shared_ptr<UcxOutputQueue>>& dropped);
+
+  // How long a Pending output queue with no bound server lives.
+  const std::chrono::milliseconds pendingTimeout_;
+
   // One output queue per task ID, from the first contact to its erasure. The
   // lock only adds and erases output queues; it is taken before an output
   // queue's lock.
-  folly::Synchronized<
-      std::unordered_map<std::string, std::shared_ptr<UcxOutputQueue>>,
-      std::mutex>
-      outputQueues_;
+  folly::Synchronized<OutputQueueMap, std::mutex> outputQueues_;
 };
 
 } // namespace facebook::velox::ucx_exchange

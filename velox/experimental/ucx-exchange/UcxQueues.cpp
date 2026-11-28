@@ -199,7 +199,8 @@ void UcxOutputQueue::Deferred::run() {
 }
 
 UcxOutputQueue::UcxOutputQueue(std::string taskId)
-    : taskId_(std::move(taskId)) {}
+    : taskId_(std::move(taskId)),
+      createdAt_(std::chrono::steady_clock::now()) {}
 
 bool UcxOutputQueue::initialize(
     std::shared_ptr<exec::Task> task,
@@ -299,6 +300,17 @@ bool UcxOutputQueue::isDroppable() {
   std::lock_guard<std::mutex> l(mutex_);
   return state_ == OutputQueueState::kRemoved && removedTask_.expired() &&
       numBoundReaders_ == 0;
+}
+
+bool UcxOutputQueue::isStalePending(
+    std::chrono::steady_clock::time_point now,
+    std::chrono::milliseconds timeout) {
+  // createdAt_ never changes, so a young output queue is not locked.
+  if (now - createdAt_ <= timeout) {
+    return false;
+  }
+  std::lock_guard<std::mutex> l(mutex_);
+  return state_ == OutputQueueState::kPending && numBoundReaders_ == 0;
 }
 
 DestinationDecision UcxOutputQueue::applyLocked(
