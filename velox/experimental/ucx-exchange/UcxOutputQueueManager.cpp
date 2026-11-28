@@ -173,16 +173,16 @@ std::shared_ptr<UcxOutputQueue> UcxOutputQueueManager::bindReader(
 void UcxOutputQueueManager::consumerGone(
     std::string_view taskId,
     int destination) {
-  auto outputQueue = outputQueues_.withLock(
-      [&](auto& outputQueues) -> std::shared_ptr<UcxOutputQueue> {
-        auto it = outputQueues.find(std::string{taskId});
-        return it != outputQueues.end() ? it->second : nullptr;
-      });
-  if (outputQueue == nullptr) {
-    VLOG(1) << "Dropping a close for unknown UCX producer task " << taskId
-            << ", destination " << destination;
-    return;
-  }
+  auto outputQueue = outputQueues_.withLock([&](auto& outputQueues) {
+    auto& outputQueue = outputQueues[std::string{taskId}];
+    if (outputQueue == nullptr) {
+      VLOG(2) << "[QUEUE-MGR] task=" << taskId << " dest=" << destination
+              << " creating Pending output queue (close arrived before task "
+                 "init)";
+      outputQueue = std::make_shared<UcxOutputQueue>(std::string{taskId});
+    }
+    return outputQueue;
+  });
   // Outside the manager's lock: the output queue calls its release callback.
   outputQueue->consumerGone(destination);
 }

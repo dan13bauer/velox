@@ -1825,21 +1825,77 @@ TEST_F(UcxOutputQueueManagerTest, releasingGoneConsumerDeletesItsResults) {
   queueManager_->removeTask(taskId);
 }
 
-// A close for a task this worker has not seen is dropped: it creates no output
-// queue that nothing would erase.
-TEST_F(UcxOutputQueueManagerTest, consumerGoneForUnknownTaskIsDropped) {
-  const std::string taskId = "unknownTaskOfGoneConsumer";
+// A close can arrive before the producer's worker knows the task, also before
+// the handshake that names the same destination. It then creates a Pending
+// output queue with the destination Released, whose server stops at once. The
+// producer that initializes later claims the output queue and finishes without
+// that consumer.
+TEST_F(UcxOutputQueueManagerTest, closeOfUnknownTaskCreatesPendingQueue) {
+  const std::string taskId = "closeOfUnknownTask";
   queueManager_ = std::make_shared<UcxOutputQueueManager>();
   queueManager_->consumerGone(taskId, 0);
-  EXPECT_EQ(queueManager_->stats(taskId), std::nullopt);
-  // A later reader gets a new Pending output queue, with destination 0
-  // Unpublished.
+  ASSERT_TRUE(queueManager_->stats(taskId).has_value());
+
   auto outputQueue =
       queueManager_->bindReader(taskId, 0, /*onReleased=*/nullptr);
   EXPECT_EQ(outputQueue->state(), OutputQueueState::kPending);
-  EXPECT_EQ(outputQueue->destinationState(0), DestinationState::kUnpublished);
+  EXPECT_EQ(outputQueue->destinationState(0), DestinationState::kReleased);
+  std::optional<ReaderStep> step;
+  outputQueue->getData(0, storeStep(step), /*intraNode=*/false);
+  ASSERT_TRUE(step.has_value());
+  EXPECT_EQ(step->kind, ReaderStep::Kind::kStop);
   queueManager_->releaseReader(outputQueue, 0);
-  EXPECT_EQ(queueManager_->stats(taskId), std::nullopt);
+  ASSERT_TRUE(queueManager_->stats(taskId).has_value());
+
+  auto task = initializeTask(
+      taskId, /*numDestinations=*/1, /*numDrivers=*/1, /*cleanup=*/false);
+  EXPECT_EQ(outputQueue->state(), OutputQueueState::kActive);
+  EXPECT_EQ(outputQueue->destinationState(0), DestinationState::kReleased);
+  noMoreData(taskId);
+  EXPECT_TRUE(queueManager_->isFinished(taskId));
+  EXPECT_EQ(task->state(), TaskState::kFinished);
+  queueManager_->removeTask(taskId);
+}
+
+// A late close for a task that was removed and swept creates a Pending output
+// queue with the destination Released. A new task that reuses the ID before the
+// sweep drops that output queue claims it: its destination starts Released, so
+// its output for that destination is dropped and it finishes without a reader.
+// Presto task IDs carry an attempt number and are not reused.
+TEST_F(UcxOutputQueueManagerTest, reusedTaskIdClaimsReleasedDestination) {
+  const std::string taskId = "reusedTaskIdAfterLateClose";
+  queueManager_ = std::make_shared<UcxOutputQueueManager>();
+  auto registry = IntraNodeTransferRegistry::getInstance();
+  const IntraNodeTransferKey key{
+      taskId, /*destination=*/0, /*sequenceNumber=*/0};
+  {
+    auto oldTask = initializeTask(
+        taskId, /*numDestinations=*/1, /*numDrivers=*/1, /*cleanup=*/false);
+    oldTask->requestAbort().wait();
+    queueManager_->removeTask(taskId);
+  }
+  auto other = initializeTask(
+      "sweepTriggerOfReusedTaskId",
+      /*numDestinations=*/1,
+      /*numDrivers=*/1,
+      /*cleanup=*/false);
+  // The sweep dropped the Removed output queue with its cancellation.
+  ASSERT_FALSE(registry->poll(key).has_value());
+
+  queueManager_->consumerGone(taskId, 0);
+  auto newTask = initializeTask(
+      taskId, /*numDestinations=*/1, /*numDrivers=*/1, /*cleanup=*/false);
+  auto outputQueue =
+      queueManager_->bindReader(taskId, 0, /*onReleased=*/nullptr);
+  EXPECT_EQ(outputQueue->destinationState(0), DestinationState::kReleased);
+  queueManager_->releaseReader(outputQueue, 0);
+  enqueue(taskId, /*size=*/10);
+  EXPECT_EQ(queueManager_->stats(taskId)->bufferedPages, 0);
+  noMoreData(taskId);
+  EXPECT_TRUE(queueManager_->isFinished(taskId));
+  EXPECT_EQ(newTask->state(), TaskState::kFinished);
+  queueManager_->removeTask(taskId);
+  registry->clearCancelledTask(taskId);
 }
 
 // A consumer that goes away before its destination is published keeps the

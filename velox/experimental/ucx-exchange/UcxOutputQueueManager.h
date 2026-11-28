@@ -133,7 +133,11 @@ class UcxOutputQueueManager : public exec::OutputBufferManager {
       std::function<void()> onReleased);
 
   /// Releases 'destination' of task 'taskId' because its consumer sent the
-  /// close message or its endpoint closed. Drops a close for an unknown task.
+  /// close message or its endpoint closed. The close can arrive before the
+  /// handshake and before the task initializes, so for an unknown task it
+  /// creates a Pending output queue with 'destination' Released. The task
+  /// claims it when it initializes, a task that reuses the ID of a removed and
+  /// swept task included; otherwise the sweep of initializeTask() drops it.
   void consumerGone(std::string_view taskId, int destination);
 
   /// Unbinds a reader. Erases a Pending output queue that has no bound reader

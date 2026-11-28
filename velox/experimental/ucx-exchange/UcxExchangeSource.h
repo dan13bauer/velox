@@ -102,9 +102,10 @@ class UcxExchangeSource
   /// Closes the source before its stream ended, as when a LIMIT has all the
   /// rows it needs. UcxExchangeClient calls it only for a source whose server
   /// the exchange queue says to tell. Marks the source closed and requeues it;
-  /// on the Communicator thread, process() then sends the close message, once
-  /// the handshake response has arrived or kCloseTimeout has passed, and
-  /// cleans up. Safe to call from any thread.
+  /// on the Communicator thread, process() then sends the close message at
+  /// once, also during the handshake, unless the source ended, and cleans up.
+  /// A source that has not connected yet connects to send only the close
+  /// message. Safe to call from any thread.
   void close();
 
   /// Ends the source with a transport error that names the endpoint's close
@@ -120,12 +121,6 @@ class UcxExchangeSource
   /// thread to wake up this source after it went dormant due to backpressure.
   /// Uses CAS to ensure exactly one wake-up per dormant period.
   void resumeFromBackpressure();
-
-  /// How long a source that closes during the handshake waits for the
-  /// handshake response, which tells it whether the producer accepted the
-  /// handshake. A source whose handshake was sent but that gets no response in
-  /// time sends the close message anyway, and then ends.
-  static constexpr std::chrono::seconds kCloseTimeout{1};
 
   // Backpressure thresholds. Public so UcxExchangeClient can use them.
   static constexpr int32_t kBackpressureHighWaterMark = 32;
@@ -194,6 +189,10 @@ class UcxExchangeSource
 
   // @brief Sets the endpoint for this receiver.
   void setEndpoint(std::shared_ptr<EndpointRef> endpointRef);
+
+  // Gets the endpoint to the producer's worker and sets it. Returns false if
+  // the connect failed, which ends the source with a transport error.
+  bool connect();
 
   // @brief Sends a handshake request to the server and starts the handshake
   // timer. The endpoint must exist.
@@ -264,9 +263,10 @@ class UcxExchangeSource
   // Removes the state associated with the source, called by the state-machine.
   void cleanUp();
 
-  // Runs process() for a closed source. Returns false if the source is in
-  // Created, which connects as usual so that it can send the close message.
-  bool processClosed();
+  // Runs process() for a closed source. Sends the close message unless the
+  // source ended, and cleans up; a source in Created connects first and sends
+  // no handshake.
+  void processClosed();
 
   // Returns the completion callback of a request, which runs 'handler' on this
   // source if the source still exists. No exception may leave a UCX callback,
@@ -329,9 +329,6 @@ class UcxExchangeSource
   // The id of this source's entry in 'queue_'.
   const UcxExchangeQueue::SourceId sourceId_;
   std::atomic<bool> closed_{false};
-  // Set kCloseTimeout after close(): a source still in the handshake then
-  // ends, and sends the close message if its handshake was sent.
-  std::atomic<bool> closeDeadlineExpired_{false};
   // How long the source waits for the handshake response. Set when the
   // handshake is sent. Used only on the Communicator thread.
   std::chrono::milliseconds handshakeTimeout_{0};

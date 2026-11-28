@@ -149,34 +149,16 @@ std::shared_ptr<UcxExchangeSource> UcxExchangeSource::create(
 }
 
 void UcxExchangeSource::process() {
-  if (closed_.load(std::memory_order_acquire) && processClosed()) {
+  if (closed_.load(std::memory_order_acquire)) {
+    processClosed();
     return;
   }
 
   switch (state_) {
     case ReceiverState::Created: {
-      // Get the endpoint. Creating it throws when the address does not
-      // resolve; the exception must not leave the Communicator thread.
-      HostPort hp{host_, port_};
-      std::shared_ptr<UcxExchangeSource> selfPtr = getSelfPtr();
-      std::shared_ptr<EndpointRef> epRef;
-      std::optional<std::string> connectError;
-      try {
-        epRef = communicator_->assocEndpointRef(selfPtr, hp);
-        if (epRef == nullptr) {
-          connectError = "no endpoint";
-        }
-      } catch (const VeloxException& e) {
-        connectError = e.message();
-      } catch (const std::exception& e) {
-        connectError = e.what();
-      }
-      if (connectError.has_value()) {
-        end(ChannelOutcome::transportError(
-            formatError("Failed to connect to producer,", *connectError)));
+      if (!connect()) {
         break;
       }
-      setEndpoint(epRef);
       setStateIf(
           ReceiverState::Created, ReceiverState::WaitingForHandshakeComplete);
       sendHandshake();
@@ -247,55 +229,42 @@ void UcxExchangeSource::process() {
   }
 }
 
-bool UcxExchangeSource::processClosed() {
+void UcxExchangeSource::processClosed() {
   switch (getState()) {
     case ReceiverState::Created:
-      // Connect anyway: a server may wait for this source. A failed connect
-      // ends the source, and the queue ignores the error of a Released entry.
-      return false;
-    case ReceiverState::WaitingForHandshakeComplete:
-    case ReceiverState::WaitingForHandshakeResponse:
-      // Until the response arrives, the source does not know whether the
-      // producer accepted the handshake. The handshake callbacks, the
-      // endpoint's close and the close deadline requeue the source.
-      if (!closeDeadlineExpired_.load(std::memory_order_acquire)) {
-        if (getState() == ReceiverState::WaitingForHandshakeResponse) {
-          receiveHandshakeResponse();
-        }
-        return true;
+      // Connects only to send the close message: the producer's destination
+      // for this source may be published and wait for a reader. A failed
+      // connect ends the source, and the queue ignores the error of a Released
+      // source.
+      if (!connect()) {
+        return;
       }
-      if (getState() == ReceiverState::WaitingForHandshakeResponse) {
-        // The handshake was sent, so the producer's worker may have created a
-        // server whose response is lost or late. The close goes to the
-        // producer task's output queue, if there is one, which releases the
-        // destination whether or not that server exists.
-        VLOG(1) << toString()
-                << " closed without a handshake response, sending the close";
-        sendClose();
-      } else {
-        // A handshake still in flight can reach the producer after the
-        // source gives up. While the endpoint stays open, the server it
-        // creates then waits until the coordinator aborts the producer task;
-        // a closed endpoint releases the destination.
-        VLOG(1) << toString()
-                << " closed before its handshake send completed, sending no "
-                   "close";
-      }
+      sendClose();
       setState(ReceiverState::Done);
       cleanUp();
-      return true;
+      return;
+    case ReceiverState::WaitingForHandshakeComplete:
+    case ReceiverState::WaitingForHandshakeResponse:
+      // The handshake may reach the producer's worker before or after the
+      // close, or not at all. The close goes to the producer task's output
+      // queue, which the producer's worker creates if it does not know the
+      // task yet, and releases the destination whether or not a server exists.
+      // A server that the handshake creates later stops without sending.
+      VLOG(1) << toString()
+              << " closed during the handshake, sending the close";
+      [[fallthrough]];
     case ReceiverState::ReadyToReceive:
     case ReceiverState::WaitingForMetadata:
     case ReceiverState::WaitingForData:
     case ReceiverState::WaitingForIntraNodeData:
-      // The server accepted the handshake, and the channel has not ended.
+      // The channel has not ended.
       sendClose();
       setState(ReceiverState::Done);
       cleanUp();
-      return true;
+      return;
     case ReceiverState::Done:
       cleanUp();
-      return true;
+      return;
   }
   VELOX_UNREACHABLE();
 }
@@ -424,21 +393,6 @@ void UcxExchangeSource::close() {
 
   VLOG(1) << toString() << " UcxExchangeSource::close called.";
 
-  // Bounds the wait for the handshake response. The timer fires on the
-  // Timekeeper's thread, so it only sets a flag and requeues; the
-  // Communicator thread acts on it. A timer that cannot be scheduled expires
-  // at once.
-  std::weak_ptr<UcxExchangeSource> weak = weak_from_this();
-  folly::futures::sleep(kCloseTimeout)
-      .via(&folly::InlineExecutor::instance())
-      .thenTry([weak](folly::Try<folly::Unit>&& /*result*/) {
-        auto self = weak.lock();
-        if (self == nullptr || self->getState() == ReceiverState::Done) {
-          return;
-        }
-        self->closeDeadlineExpired_.store(true, std::memory_order_release);
-        self->communicator_->addToWorkQueue(self);
-      });
   // Let the Communicator progress thread tell the server and clean up.
   communicator_->addToWorkQueue(getSelfPtr());
 }
@@ -547,6 +501,31 @@ void UcxExchangeSource::setEndpoint(std::shared_ptr<EndpointRef> endpointRef) {
   endpointRef_ = std::move(endpointRef);
 }
 
+bool UcxExchangeSource::connect() {
+  // Creating the endpoint throws when the address does not resolve; the
+  // exception must not leave the Communicator thread.
+  std::shared_ptr<EndpointRef> epRef;
+  std::optional<std::string> connectError;
+  try {
+    epRef =
+        communicator_->assocEndpointRef(getSelfPtr(), HostPort{host_, port_});
+    if (epRef == nullptr) {
+      connectError = "no endpoint";
+    }
+  } catch (const VeloxException& e) {
+    connectError = e.message();
+  } catch (const std::exception& e) {
+    connectError = e.what();
+  }
+  if (connectError.has_value()) {
+    end(ChannelOutcome::transportError(
+        formatError("Failed to connect to producer,", *connectError)));
+    return false;
+  }
+  setEndpoint(std::move(epRef));
+  return true;
+}
+
 void UcxExchangeSource::sendHandshake() {
   std::shared_ptr<HandshakeMsg> handshakeReq = std::make_shared<HandshakeMsg>();
   handshakeReq->destination = partitionKey_.destination;
@@ -636,8 +615,8 @@ void UcxExchangeSource::onHandshake(
   // transmitted). The parameter exists only because UCXX uses it as a lifetime
   // handle; letting it go out of scope releases the send buffer.
 
-  // A closed source completes the handshake too: it sends the close message
-  // once the response arrives or the close deadline passes.
+  // A closed source that process() has not yet ended completes the handshake
+  // too; process() then sends the close message.
   // Guard against replayed callbacks from UCP wireup replay.
   if (getState() != ReceiverState::WaitingForHandshakeComplete) {
     VLOG(2) << toString() << " onHandshake called in state "
@@ -883,8 +862,9 @@ void UcxExchangeSource::receiveHandshakeResponse() {
 void UcxExchangeSource::onHandshakeResponse(
     ucs_status_t status,
     std::shared_ptr<void> arg) {
-  // A closed source handles the response too: process() then sends the close
-  // message, unless the response rejected the handshake.
+  // A closed source that process() has not yet ended handles the response too:
+  // process() then sends the close message, unless the response rejected the
+  // handshake.
   // Guard against replayed callbacks from UCP wireup replay.
   if (getState() != ReceiverState::WaitingForHandshakeResponse) {
     VLOG(2) << toString() << " onHandshakeResponse called in state "
