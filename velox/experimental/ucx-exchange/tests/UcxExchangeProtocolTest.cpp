@@ -96,9 +96,9 @@ TEST(UcxExchangeProtocolTest, handshakeResponseIsSixteenBytes) {
   EXPECT_EQ(offsetof(HandshakeResponse, protocolVersion), 8);
 }
 
-TEST(UcxExchangeProtocolTest, olderResponseReadsVersionZero) {
-  // An older server sends 8 bytes into the 16-byte buffer, which stays zero
-  // beyond them.
+TEST(UcxExchangeProtocolTest, shortResponseReadsVersionZero) {
+  // A response of 8 bytes, which no protocol version sends, leaves the 16-byte
+  // buffer zero beyond them.
   std::array<uint8_t, sizeof(HandshakeResponse)> bytes{};
   bytes[0] = 1;
 

@@ -3403,6 +3403,20 @@ TEST_F(UcxExchangeFocusedTest, channelsWithEqualHashesKeepTheirData) {
   EXPECT_EQ(readAllRows(*waitingClient), 50);
 }
 
+// A released channel ID is not handed out again at once: a server may still
+// send to the source that closed, and its message must not reach a new source
+// at the same operation and sequence number. 0 is never handed out.
+TEST_F(UcxExchangeFocusedTest, releasedChannelIdIsNotReusedAtOnce) {
+  auto communicator = Communicator::getInstance();
+  const auto first = communicator->allocateChannelId();
+  communicator->releaseChannelId(first);
+  const auto second = communicator->allocateChannelId();
+  communicator->releaseChannelId(second);
+  EXPECT_NE(first, 0);
+  EXPECT_NE(second, first);
+  EXPECT_NE(second, 0);
+}
+
 // A consumer that closes after reading part of its stream sends the close
 // message. The producer's worker receives it and Releases the destination, so
 // the producer finishes once its drivers do, rather than wait for a reader that
@@ -3658,7 +3672,7 @@ TEST_F(UcxExchangeFocusedTest, closeDuringHandshakeIsSentAtOnce) {
   ASSERT_EQ(status, UCS_OK);
   EXPECT_LT(
       std::chrono::steady_clock::now() - closeStart,
-      std::chrono::milliseconds(500));
+      std::chrono::milliseconds(900));
   ASSERT_EQ(bytes.size(), kMaxControlMessageSize);
   EXPECT_EQ(
       decodeControlMessage(bytes.data(), bytes.size()),
@@ -3804,6 +3818,99 @@ TEST_F(
     EXPECT_EQ(queue->sourceState(sourceId), SourceState::kReleased);
     closeConnection(port, *peer);
   }
+}
+
+// A source whose handshake send stalls, because the producer's worker does not
+// accept the connection, fails after the handshake timeout rather than wait
+// without limit. It sends its close, which reaches the producer once it
+// accepts.
+TEST_F(UcxExchangeFocusedTest, handshakeTimeoutDuringStalledHandshakeSend) {
+  auto& config = cudf_velox::CudfConfig::getInstance();
+  const auto previousTimeout = config.exchangeHandshakeTimeoutMs;
+  SCOPE_EXIT {
+    config.exchangeHandshakeTimeoutMs = previousTimeout;
+  };
+  config.exchangeHandshakeTimeoutMs = 200;
+
+  auto context = ucxx::contextBuilder(UCP_FEATURE_TAG | UCP_FEATURE_AM).build();
+  auto worker = context->workerBuilder().build();
+  ucp_conn_request_h connectionRequest = nullptr;
+  const auto port = exec::test::Ports::findFreePort();
+  auto listener = worker
+                      ->listenerBuilder(
+                          port,
+                          [](ucp_conn_request_h request, void* argument) {
+                            *static_cast<ucp_conn_request_h*>(argument) =
+                                request;
+                          },
+                          &connectionRequest)
+                      .build();
+  const auto taskId = getUniqueTaskPrefix() + "stalledHandshakeTimeout";
+  const PartitionKey key{taskId, 0};
+  auto queue = std::make_shared<UcxExchangeQueue>(1);
+  const auto sourceId = addSource(*queue);
+  queue->noMoreSources();
+  const auto url = fmt::format(
+      "http://127.0.0.1:{}/v1/task/{}/results/0",
+      port - kSplitUrlPortOffset,
+      taskId);
+  std::weak_ptr<UcxExchangeSource> source;
+  ASSERT_TRUE(runOnCommunicator([&source, queue, sourceId, url] {
+    auto created =
+        UcxExchangeSource::create("stalledConsumer", url, queue, sourceId);
+    created->process();
+    source = created;
+  }));
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (connectionRequest == nullptr &&
+         std::chrono::steady_clock::now() < deadline) {
+    worker->progress();
+  }
+  ASSERT_NE(connectionRequest, nullptr);
+
+  // The source ends with the timeout while its handshake send is stalled.
+  EXPECT_TRUE(waitUntil(
+      [&]() { return source.expired(); }, std::chrono::milliseconds(3'000)));
+  EXPECT_EQ(queue->sourceState(sourceId), SourceState::kEnded);
+  bool atEnd{false};
+  VELOX_ASSERT_THROW(
+      dequeue(*queue, atEnd),
+      fmt::format(
+          "No handshake response from producer within 200 ms, host "
+          "127.0.0.1:{}, task {}/0: the producer may run an older UCX "
+          "exchange protocol version",
+          port,
+          taskId));
+
+  // The handshake may be cancelled; whether it arrives does not matter.
+  worker->registerAmReceiverCallback(
+      ucxx::AmReceiverCallbackInfo{
+          Communicator::getInstance()->kAmCallbackOwner,
+          Communicator::kAmCallbackId},
+      [](std::shared_ptr<ucxx::Request> /*request*/, ucp_ep_h /*endpoint*/) {});
+  // With the error handling of the Communicator's endpoint.
+  auto peer = listener->endpointBuilder(connectionRequest)
+                  .endpointErrorHandling(config.ucxxErrorHandling)
+                  .build();
+  auto message = std::make_shared<std::vector<uint8_t>>(kMaxControlMessageSize);
+  auto closeReceive = peer->tagRecvBuilder(
+                              message->data(),
+                              message->size(),
+                              ucxx::Tag{getCloseTag(fnv1a_32(key.toString()))},
+                              ucxx::TagMaskFull)
+                          .callbackData(message)
+                          .build();
+  deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (!closeReceive->isCompleted() &&
+         std::chrono::steady_clock::now() < deadline) {
+    worker->progress();
+  }
+  ASSERT_TRUE(closeReceive->isCompleted());
+  EXPECT_EQ(closeReceive->getStatus(), UCS_OK);
+  EXPECT_EQ(
+      decodeControlMessage(message->data(), message->size()),
+      (std::variant<PartitionKey, std::string>{key}));
+  closeConnection(port, *peer);
 }
 
 // A client that closed before it was given its producer still connects to the

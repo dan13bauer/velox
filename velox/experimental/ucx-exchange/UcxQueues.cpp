@@ -310,7 +310,12 @@ bool UcxOutputQueue::isStalePending(
     return false;
   }
   std::lock_guard<std::mutex> l(mutex_);
-  return state_ == OutputQueueState::kPending && numBoundReaders_ == 0;
+  if (state_ != OutputQueueState::kPending || numBoundReaders_ != 0) {
+    return false;
+  }
+  // A failed initialization keeps the output queue while its Task lives, so
+  // that the removal of the Task finds it.
+  return !failedInitialization_ || removedTask_.expired();
 }
 
 DestinationDecision UcxOutputQueue::applyLocked(
@@ -867,6 +872,12 @@ bool UcxOutputQueue::isFinished() {
 
 bool UcxOutputQueue::isFinishedLocked() {
   if (state_ != OutputQueueState::kActive) {
+    return false;
+  }
+  // The caller of sendFailed() posts the task's failure to its executor. A
+  // clean finish before it runs would drop that error and leave the failed
+  // destination's consumer waiting.
+  if (sendFailure_.has_value()) {
     return false;
   }
   for (const auto& [index, destination] : unpublishedDestinations_) {

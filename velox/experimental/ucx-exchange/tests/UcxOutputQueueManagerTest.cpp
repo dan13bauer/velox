@@ -32,6 +32,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <thread>
 #include <type_traits>
 #include <vector>
@@ -1067,6 +1068,42 @@ TEST_F(UcxOutputQueueManagerTest, sweepKeepsYoungPendingQueue) {
       /*numDrivers=*/1,
       /*cleanup=*/false);
   EXPECT_TRUE(queueManager_->stats(taskId).has_value());
+}
+
+// A Pending output queue whose initialization failed is kept past the timeout
+// while its Task lives, so that its removal ties the Removed output queue to
+// the Task. Once the Task is gone, the sweep drops it.
+TEST_F(
+    UcxOutputQueueManagerTest,
+    sweepKeepsFailedInitializationWhileTaskLives) {
+  const std::string taskId = "staleFailedInitialization";
+  queueManager_ = makeShortTimeoutManager();
+  auto task = createSourceTask(taskId, pool_, UcxTestData::kTestRowType);
+  VELOX_ASSERT_THROW(
+      queueManager_->initializeTask(
+          task,
+          core::PartitionedOutputNode::Kind::kPartitioned,
+          /*numDestinations=*/-1,
+          /*numDrivers=*/1),
+      "Number of destinations must be non-negative");
+
+  std::this_thread::sleep_for(std::chrono::milliseconds{100});
+  auto other = initializeTask(
+      "sweepTriggerWhileTaskLives",
+      /*numDestinations=*/1,
+      /*numDrivers=*/1,
+      /*cleanup=*/false);
+  EXPECT_TRUE(queueManager_->stats(taskId).has_value());
+
+  std::weak_ptr<Task> weakTask = task;
+  task.reset();
+  ASSERT_TRUE(weakTask.expired());
+  auto another = initializeTask(
+      "sweepTriggerAfterTaskDestroyed",
+      /*numDestinations=*/1,
+      /*numDrivers=*/1,
+      /*cleanup=*/false);
+  EXPECT_EQ(queueManager_->stats(taskId), std::nullopt);
 }
 
 // The producer task of a stale Pending output queue claims it: its Released
@@ -2134,6 +2171,40 @@ TEST_F(UcxOutputQueueManagerTest, failTaskRunsOnTaskExecutor) {
   const auto runThreadIds = executor.runThreadIds();
   ASSERT_EQ(runThreadIds.size(), 1);
   EXPECT_NE(runThreadIds[0], std::this_thread::get_id());
+  queueManager_->removeTask(taskId);
+}
+
+// A recorded send failure keeps the task from finishing while its posted
+// setError() waits on the executor: releasing the other destinations and the
+// last driver's end must not finish the task cleanly, which would drop the
+// failure and leave the failed destination's consumer waiting.
+TEST_F(UcxOutputQueueManagerTest, sendFailureKeepsTaskFromFinishing) {
+  const std::string taskId = "sendFailureKeepsTaskFromFinishing";
+  RecordingExecutor executor;
+  auto task = makeProducerTaskWithExecutor(taskId, pool_.get(), &executor);
+  queueManager_->removeTask(taskId);
+  queueManager_->initializeTask(
+      task, core::PartitionedOutputNode::Kind::kPartitioned, 2, 1);
+  auto outputQueue =
+      queueManager_->bindReader(taskId, 0, /*onReleased=*/nullptr);
+
+  auto error = outputQueue->sendFailed(0, "Injected send failure");
+  ASSERT_TRUE(error.has_value());
+  UcxOutputQueueManager::failTaskOnExecutor(task, *error);
+  ASSERT_EQ(executor.numAdds(), 1);
+
+  noMoreData(taskId);
+  fetchEndMarker(taskId, 1);
+  EXPECT_FALSE(queueManager_->isFinished(taskId));
+  EXPECT_EQ(task->state(), TaskState::kRunning);
+
+  executor.openGate();
+  ASSERT_TRUE(exec::test::TaskMonitor::waitForFailure(*task, 3'000'000));
+  EXPECT_EQ(task->state(), TaskState::kFailed);
+  EXPECT_THAT(
+      task->errorMessage(),
+      testing::HasSubstr("Failed to send to consumer over UCX"));
+  queueManager_->releaseReader(outputQueue, 0);
   queueManager_->removeTask(taskId);
 }
 

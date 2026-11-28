@@ -57,7 +57,8 @@ class UcxOutputQueueManager : public exec::OutputBufferManager {
   /// First sweeps the output queues of other tasks: drops each Removed one
   /// whose Task is gone and that has no bound server, together with the task's
   /// cancellation in IntraNodeTransferRegistry, and each Pending one that has
-  /// no bound server and is older than the pending timeout.
+  /// no bound server and is older than the pending timeout, unless its
+  /// initialization failed and its Task lives.
   /// @param task The task.
   /// @param kind The output mode (partitioned, broadcast, etc.)
   /// @param numDestinations The number of destinations (partitions) of this
