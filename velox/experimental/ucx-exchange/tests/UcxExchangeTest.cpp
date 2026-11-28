@@ -326,13 +326,13 @@ class UcxExchangeFocusedTest : public UcxExchangeTestBase {
   static void sendCloseMessage(
       const std::shared_ptr<TerminalMetadataSession>& session) {
     EXPECT_TRUE(runOnCommunicator([session] {
-      auto message = std::make_shared<CloseMsg>(
-          makeCloseMsg(PartitionKey{session->taskId, 0}));
+      auto message = std::make_shared<std::vector<uint8_t>>(
+          encodeCloseMessage(PartitionKey{session->taskId, 0}));
       session->closeRequest =
           session->endpoint->endpoint_
               ->tagSendBuilder(
-                  message.get(),
-                  sizeof(CloseMsg),
+                  message->data(),
+                  message->size(),
                   ucxx::Tag{getCloseTag(
                       fnv1a_32(PartitionKey{session->taskId, 0}.toString()))})
               .callbackData(message)
@@ -3568,30 +3568,30 @@ TEST_F(UcxExchangeFocusedTest, closeDuringHandshakeWaitsForResponse) {
               sizeof(response),
               std::chrono::seconds(3)),
           UCS_OK);
-      const auto [status, bytes] =
-          peer->receiveTag(closeTag, sizeof(CloseMsg), std::chrono::seconds(3));
+      const auto [status, bytes] = peer->receiveTag(
+          closeTag, kMaxControlMessageSize, std::chrono::seconds(3));
       ASSERT_EQ(status, UCS_OK);
-      ASSERT_EQ(bytes.size(), sizeof(CloseMsg));
-      CloseMsg message;
-      std::memcpy(&message, bytes.data(), sizeof(message));
-      EXPECT_EQ(decodeCloseMsg(message), key);
+      ASSERT_EQ(bytes.size(), kMaxControlMessageSize);
+      EXPECT_EQ(
+          decodeControlMessage(bytes.data(), bytes.size()),
+          (std::variant<PartitionKey, std::string>{key}));
       EXPECT_TRUE(waitUntil(
           [&]() { return source.expired(); },
           std::chrono::milliseconds(3'000)));
     } else {
       const auto [status, bytes] = peer->receiveTag(
           closeTag,
-          sizeof(CloseMsg),
+          kMaxControlMessageSize,
           UcxExchangeSource::kCloseTimeout + std::chrono::seconds(2));
       ASSERT_EQ(status, UCS_OK);
       // The timer may fire a little early.
       EXPECT_GE(
           std::chrono::steady_clock::now() - closeStart,
           UcxExchangeSource::kCloseTimeout - std::chrono::milliseconds(100));
-      ASSERT_EQ(bytes.size(), sizeof(CloseMsg));
-      CloseMsg message;
-      std::memcpy(&message, bytes.data(), sizeof(message));
-      EXPECT_EQ(decodeCloseMsg(message), key);
+      ASSERT_EQ(bytes.size(), kMaxControlMessageSize);
+      EXPECT_EQ(
+          decodeControlMessage(bytes.data(), bytes.size()),
+          (std::variant<PartitionKey, std::string>{key}));
       EXPECT_TRUE(waitUntil(
           [&]() { return source.expired(); },
           std::chrono::milliseconds(3'000)));
@@ -3709,11 +3709,12 @@ TEST_F(
                   ucxx::Tag{getHandshakeResponseTag(fnv1a_32(key.toString()))})
               .callbackData(response)
               .build();
-      auto message = std::make_shared<CloseMsg>();
+      auto message =
+          std::make_shared<std::vector<uint8_t>>(kMaxControlMessageSize);
       auto closeReceive =
           peer->tagRecvBuilder(
-                  message.get(),
-                  sizeof(*message),
+                  message->data(),
+                  message->size(),
                   ucxx::Tag{getCloseTag(fnv1a_32(key.toString()))},
                   ucxx::TagMaskFull)
               .callbackData(message)
@@ -3725,7 +3726,9 @@ TEST_F(
       }
       ASSERT_TRUE(closeReceive->isCompleted());
       EXPECT_EQ(closeReceive->getStatus(), UCS_OK);
-      EXPECT_EQ(decodeCloseMsg(*message), key);
+      EXPECT_EQ(
+          decodeControlMessage(message->data(), message->size()),
+          (std::variant<PartitionKey, std::string>{key}));
       EXPECT_TRUE(responseRequest->isCompleted());
       EXPECT_TRUE(waitUntil(
           [&]() { return source.expired(); },
@@ -3832,12 +3835,12 @@ TEST_F(UcxExchangeFocusedTest, closeBeforeHandshakeStopsServer) {
 
   auto peer = FakeUcxPeer::connect(
       "127.0.0.1", Communicator::getInstance()->getListenerPort());
-  const auto message = makeCloseMsg(key);
+  const auto message = encodeCloseMessage(key);
   ASSERT_EQ(
       peer->sendTag(
           getCloseTag(keyHash),
-          &message,
-          sizeof(message),
+          message.data(),
+          message.size(),
           std::chrono::seconds(3)),
       UCS_OK);
   ASSERT_TRUE(waitUntil(
@@ -3885,6 +3888,68 @@ TEST_F(UcxExchangeFocusedTest, closeBeforeHandshakeStopsServer) {
       std::chrono::milliseconds(3'000)));
 }
 
+// A control message of an unknown type is dropped, and the per-worker receive
+// is posted again, so the close message that follows still releases its
+// destination.
+TEST_F(
+    UcxExchangeFocusedTest,
+    malformedControlMessageIsDroppedAndReceiveContinues) {
+  const auto taskId = getUniqueTaskPrefix() + "malformedControl";
+  const PartitionKey key{taskId, 0};
+  auto task = makeProducerTask(taskId, pool_.get());
+  queueManager()->initializeTask(
+      task,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      /*numDestinations=*/1,
+      /*numDrivers=*/1);
+  SCOPE_EXIT {
+    queueManager()->removeTask(taskId);
+  };
+  auto peer = FakeUcxPeer::connect(
+      "127.0.0.1", Communicator::getInstance()->getListenerPort());
+  // The handshake opens the destination.
+  HandshakeMsg handshake{};
+  std::memcpy(
+      handshake.taskId,
+      taskId.data(),
+      std::min(taskId.size(), sizeof(handshake.taskId) - 1));
+  handshake.destination = 0;
+  peer->sendAm(&handshake, sizeof(handshake));
+  ASSERT_EQ(
+      peer->receiveTag(
+              getHandshakeResponseTag(fnv1a_32(key.toString())),
+              sizeof(HandshakeResponse),
+              std::chrono::seconds(3))
+          .first,
+      UCS_OK);
+  ASSERT_TRUE(waitUntil(
+      [&]() { return destinationState(taskId) == DestinationState::kOpen; },
+      std::chrono::milliseconds(3'000)));
+
+  const auto closeTag = getCloseTag(fnv1a_32(key.toString()));
+  auto unknown = encodeCloseMessage(key);
+  const uint32_t unknownType = 7;
+  std::memcpy(
+      unknown.data() + offsetof(ControlMessageHeader, type), &unknownType, 4);
+  ASSERT_EQ(
+      peer->sendTag(
+          closeTag, unknown.data(), unknown.size(), std::chrono::seconds(3)),
+      UCS_OK);
+  // The unknown message releases nothing.
+  EXPECT_FALSE(waitUntil(
+      [&]() { return destinationState(taskId) == DestinationState::kReleased; },
+      std::chrono::milliseconds(300)));
+
+  const auto close = encodeCloseMessage(key);
+  ASSERT_EQ(
+      peer->sendTag(
+          closeTag, close.data(), close.size(), std::chrono::seconds(3)),
+      UCS_OK);
+  EXPECT_TRUE(waitUntil(
+      [&]() { return destinationState(taskId) == DestinationState::kReleased; },
+      std::chrono::milliseconds(3'000)));
+}
+
 // The Communicator receives every close message on its worker, also one for a
 // task it has no output queue for, as after the task's server ended and its
 // output queue was erased. It drops the message and creates no output queue.
@@ -3897,12 +3962,12 @@ TEST_F(UcxExchangeFocusedTest, terminalMetadataCloseAfterServerEndedIsDropped) {
   const PartitionKey key{"no.such.task.0.0", 0};
   auto peer = FakeUcxPeer::connect(
       "127.0.0.1", Communicator::getInstance()->getListenerPort());
-  const auto message = makeCloseMsg(key);
+  const auto message = encodeCloseMessage(key);
   EXPECT_EQ(
       peer->sendTag(
           getCloseTag(fnv1a_32(key.toString())),
-          &message,
-          sizeof(message),
+          message.data(),
+          message.size(),
           std::chrono::seconds(3)),
       UCS_OK);
   EXPECT_EQ(queueManager()->stats(key.taskId), std::nullopt);
@@ -3929,12 +3994,12 @@ TEST_F(
 
   auto peer = FakeUcxPeer::connect(
       "127.0.0.1", Communicator::getInstance()->getListenerPort());
-  const auto message = makeCloseMsg(key);
+  const auto message = encodeCloseMessage(key);
   EXPECT_EQ(
       peer->sendTag(
           getCloseTag(fnv1a_32(key.toString())),
-          &message,
-          sizeof(message),
+          message.data(),
+          message.size(),
           std::chrono::seconds(3)),
       UCS_OK);
   EXPECT_EQ(queueManager()->stats(key.taskId), std::nullopt);

@@ -266,12 +266,12 @@ TEST_F(CommunicatorStallTest, closeMessageHandledWhileAnElementRequeuesItself) {
 
   auto peer =
       FakeUcxPeer::connect("127.0.0.1", communicator->getListenerPort());
-  const auto message = makeCloseMsg(key);
+  const auto message = encodeCloseMessage(key);
   ASSERT_EQ(
       peer->sendTag(
           getCloseTag(fnv1a_32(key.toString())),
-          &message,
-          sizeof(message),
+          message.data(),
+          message.size(),
           std::chrono::seconds(3)),
       UCS_OK);
 

@@ -24,14 +24,13 @@
 #include <random>
 #include <string>
 #include <string_view>
+#include <vector>
 #include "velox/common/future/VeloxPromise.h"
 #include "velox/experimental/ucx-exchange/Acceptor.h"
 #include "velox/experimental/ucx-exchange/CommElement.h"
 #include "velox/experimental/ucx-exchange/WorkQueue.h"
 
 namespace facebook::velox::ucx_exchange {
-
-struct CloseMsg;
 
 struct HostPort {
   std::string hostname;
@@ -270,10 +269,10 @@ class Communicator {
   // Actions that postToLoop() added and run() has not run yet.
   std::deque<std::function<void()>> postedActions_;
 
-  // The buffer 'closeReceive_' receives into. The request owns it too, as its
-  // callback data. Declared before 'closeReceive_', so that it is destroyed
-  // after it.
-  std::shared_ptr<CloseMsg> closeBuffer_;
+  // The buffer 'closeReceive_' receives into, of kMaxControlMessageSize bytes.
+  // The request owns it too, as its callback data. Declared before
+  // 'closeReceive_', so that it is destroyed after it.
+  std::shared_ptr<std::vector<uint8_t>> closeBuffer_;
 
   // The one receive of every close message on this worker. Used only on the
   // Communicator thread.

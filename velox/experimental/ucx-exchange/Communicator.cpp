@@ -315,7 +315,7 @@ void Communicator::run() {
 void Communicator::postCloseReceive() {
   // A new, zero-filled buffer for each receive: a message shorter than the
   // buffer leaves the rest of it zero.
-  closeBuffer_ = std::make_shared<CloseMsg>();
+  closeBuffer_ = std::make_shared<std::vector<uint8_t>>(kMaxControlMessageSize);
   try {
     // The receive only records its status. handleCloseReceives() acts on it
     // in the loop, outside every UCX callback. The request owns the buffer,
@@ -323,8 +323,8 @@ void Communicator::postCloseReceive() {
     // cancellation that does not complete in time.
     closeReceive_ = worker_
                         ->tagRecvBuilder(
-                            closeBuffer_.get(),
-                            sizeof(CloseMsg),
+                            closeBuffer_->data(),
+                            closeBuffer_->size(),
                             ucxx::Tag{CLOSE_TAG},
                             ucxx::TagMask{kOperationTagMask})
                         .callbackData(closeBuffer_)
@@ -344,18 +344,26 @@ void Communicator::handleCloseReceives() {
   while (closeReceive_ != nullptr && closeReceive_->isCompleted()) {
     const auto status = closeReceive_->getStatus();
     if (status == UCS_OK) {
-      const auto key = decodeCloseMsg(*closeBuffer_);
-      VLOG(2) << "Received the close message for " << key.toString();
-      try {
-        UcxOutputQueueManager::getInstanceRef()->consumerGone(
-            key.taskId, static_cast<int>(key.destination));
-      } catch (const std::exception& e) {
-        LOG(ERROR) << "Cannot release a UCX exchange destination closed by its "
-                      "consumer: "
-                   << key.toString() << ": " << e.what();
+      const auto decoded =
+          decodeControlMessage(closeBuffer_->data(), closeBuffer_->size());
+      if (const auto* reason = std::get_if<std::string>(&decoded)) {
+        LOG(ERROR) << "Dropped a malformed UCX exchange control message: "
+                   << *reason;
+      } else {
+        const auto& key = std::get<PartitionKey>(decoded);
+        VLOG(2) << "Received the close message for " << key.toString();
+        try {
+          UcxOutputQueueManager::getInstanceRef()->consumerGone(
+              key.taskId, static_cast<int>(key.destination));
+        } catch (const std::exception& e) {
+          LOG(ERROR)
+              << "Cannot release a UCX exchange destination closed by its "
+                 "consumer: "
+              << key.toString() << ": " << e.what();
+        }
       }
     } else if (status != UCS_ERR_CANCELED) {
-      LOG(ERROR) << "Failed to receive a UCX exchange close message: "
+      LOG(ERROR) << "Failed to receive a UCX exchange control message: "
                  << ucs_status_string(status);
     }
     closeReceive_ = nullptr;

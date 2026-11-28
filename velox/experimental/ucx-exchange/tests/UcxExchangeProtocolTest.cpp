@@ -329,21 +329,61 @@ TEST(UcxExchangeProtocolTest, decodeRejectsChunkLengthsBeyondMessage) {
       "Truncated chunk metadata");
 }
 
-TEST(UcxExchangeProtocolTest, closeMessageRoundTrips) {
-  EXPECT_EQ(sizeof(CloseMsg), 260);
-  EXPECT_EQ(
-      decodeCloseMsg(makeCloseMsg({"task.1.0.0.0", 3})),
-      (PartitionKey{"task.1.0.0.0", 3}));
+TEST(UcxExchangeProtocolTest, closeMessageRoundTrip) {
+  const PartitionKey key{"task.1.0.0.0", 3};
+  const auto bytes = encodeCloseMessage(key);
+  EXPECT_EQ(bytes.size(), kMaxControlMessageSize);
+  EXPECT_EQ(sizeof(ControlMessageHeader), 8);
+  EXPECT_EQ(sizeof(CloseBody), 260);
+  const auto decoded = decodeControlMessage(bytes.data(), bytes.size());
+  ASSERT_TRUE(std::holds_alternative<PartitionKey>(decoded));
+  EXPECT_EQ(std::get<PartitionKey>(decoded), key);
 }
 
 TEST(UcxExchangeProtocolTest, closeMessageTruncatesLongTaskId) {
   const std::string taskId(300, 'a');
-  const auto message = makeCloseMsg({taskId, 9});
-  EXPECT_EQ(message.destination, 9);
-  EXPECT_EQ(message.taskId[sizeof(message.taskId) - 1], '\0');
+  const auto bytes = encodeCloseMessage({taskId, 9});
+  ASSERT_EQ(bytes.size(), kMaxControlMessageSize);
+  const auto decoded = decodeControlMessage(bytes.data(), bytes.size());
+  ASSERT_TRUE(std::holds_alternative<PartitionKey>(decoded));
   EXPECT_EQ(
-      decodeCloseMsg(message),
-      (PartitionKey{std::string(sizeof(message.taskId) - 1, 'a'), 9}));
+      std::get<PartitionKey>(decoded),
+      (PartitionKey{std::string(sizeof(CloseBody::taskId) - 1, 'a'), 9}));
+}
+
+TEST(UcxExchangeProtocolTest, unknownControlTypeIsRejected) {
+  auto bytes = encodeCloseMessage({"task.1.0.0.0", 3});
+  const uint32_t type = 7;
+  std::memcpy(bytes.data() + offsetof(ControlMessageHeader, type), &type, 4);
+  const auto decoded = decodeControlMessage(bytes.data(), bytes.size());
+  ASSERT_TRUE(std::holds_alternative<std::string>(decoded));
+  EXPECT_NE(
+      std::get<std::string>(decoded).find(
+          "Unknown UCX exchange control message type: 7"),
+      std::string::npos)
+      << std::get<std::string>(decoded);
+}
+
+TEST(UcxExchangeProtocolTest, controlLengthMismatchIsRejected) {
+  auto bytes = encodeCloseMessage({"task.1.0.0.0", 3});
+  const uint32_t length = 100;
+  std::memcpy(
+      bytes.data() + offsetof(ControlMessageHeader, length), &length, 4);
+  const auto decoded = decodeControlMessage(bytes.data(), bytes.size());
+  ASSERT_TRUE(std::holds_alternative<std::string>(decoded));
+  EXPECT_NE(std::get<std::string>(decoded).find("length"), std::string::npos)
+      << std::get<std::string>(decoded);
+}
+
+TEST(UcxExchangeProtocolTest, shortControlMessageIsRejected) {
+  const auto bytes = encodeCloseMessage({"task.1.0.0.0", 3});
+  EXPECT_TRUE(
+      std::holds_alternative<std::string>(
+          decodeControlMessage(bytes.data(), 4)));
+  // A header whose body the buffer does not hold.
+  EXPECT_TRUE(
+      std::holds_alternative<std::string>(decodeControlMessage(
+          bytes.data(), sizeof(ControlMessageHeader) + 10)));
 }
 
 } // namespace

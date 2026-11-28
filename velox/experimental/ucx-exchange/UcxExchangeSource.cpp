@@ -325,14 +325,15 @@ void UcxExchangeSource::sendClose() {
   if (endpointRef_ == nullptr || endpointRef_->endpoint_ == nullptr) {
     return;
   }
-  auto message = std::make_shared<CloseMsg>(makeCloseMsg(partitionKey_));
+  auto message =
+      std::make_shared<std::vector<uint8_t>>(encodeCloseMessage(partitionKey_));
   VLOG(3) << toString() << " sending the close message";
   try {
     // The request holds 'message' until the send completes.
     auto request = endpointRef_->endpoint_
                        ->tagSendBuilder(
-                           message.get(),
-                           sizeof(*message),
+                           message->data(),
+                           message->size(),
                            ucxx::Tag{getCloseTag(partitionKeyHash_)})
                        .callbackFunction([key = partitionKey_.toString()](
                                              ucs_status_t status,

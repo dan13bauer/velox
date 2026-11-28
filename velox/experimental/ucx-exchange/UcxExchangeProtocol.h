@@ -148,21 +148,47 @@ static_assert(sizeof(HandshakeResponse) == 16);
 HandshakeResponse decodeHandshakeResponse(
     const std::array<uint8_t, sizeof(HandshakeResponse)>& bytes);
 
-/// Tells a server that its consumer closed. A source sends it with
-/// getCloseTag(), as a tagged message.
-struct CloseMsg {
+/// The type of a control message, a message from a consumer to the producer
+/// worker after the handshake. All control messages travel on the tag of
+/// getCloseTag(), and the per-worker receive of the Communicator dispatches
+/// them by type.
+enum class ControlMessageType : uint32_t {
+  /// The consumer of a destination closed.
+  kClose = 1,
+};
+
+/// The start of every control message.
+struct ControlMessageHeader {
+  ControlMessageType type;
+  /// The number of bytes after the header.
+  uint32_t length;
+};
+
+static_assert(sizeof(ControlMessageHeader) == 8);
+
+/// The body of a close message.
+struct CloseBody {
   char taskId[256];
   uint32_t destination;
 };
 
-static_assert(sizeof(CloseMsg) == 260);
+static_assert(sizeof(CloseBody) == 260);
 
-/// Builds the close message of 'key'. A task ID of 256 bytes or more is cut,
-/// as in the handshake.
-CloseMsg makeCloseMsg(const PartitionKey& key);
+/// The size of the largest control message of this protocol version, and the
+/// size of the buffer that the per-worker receive posts.
+constexpr size_t kMaxControlMessageSize =
+    sizeof(ControlMessageHeader) + sizeof(CloseBody);
 
-/// Returns the partition that 'message' closes.
-PartitionKey decodeCloseMsg(const CloseMsg& message);
+/// Builds the close message of 'key', of kMaxControlMessageSize bytes. A task
+/// ID of 256 bytes or more is cut, as in the handshake.
+std::vector<uint8_t> encodeCloseMessage(const PartitionKey& key);
+
+/// Reads a control message of 'size' bytes in 'data'. Returns the partition
+/// of a valid close message, otherwise the reason to drop the message. Does
+/// not throw for a malformed message.
+std::variant<PartitionKey, std::string> decodeControlMessage(
+    const uint8_t* data,
+    size_t size);
 
 constexpr uint32_t kMagicNumber = 0x12345678;
 /// Maximum metadata buffer size for receiving. This should be large enough

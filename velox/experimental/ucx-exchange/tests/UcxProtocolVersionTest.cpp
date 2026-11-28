@@ -190,7 +190,7 @@ TEST_F(UcxProtocolVersionTest, olderProducerFailsConsumer) {
   EXPECT_EQ(
       peer->receiveTag(
               getCloseTag(fnv1a_32(PartitionKey{taskId, 0}.toString())),
-              sizeof(CloseMsg),
+              kMaxControlMessageSize,
               1s)
           .first,
       UCS_ERR_TIMED_OUT);

@@ -191,21 +191,58 @@ HandshakeResponse decodeHandshakeResponse(
   return response;
 }
 
-CloseMsg makeCloseMsg(const PartitionKey& key) {
-  CloseMsg message{};
+std::vector<uint8_t> encodeCloseMessage(const PartitionKey& key) {
+  ControlMessageHeader header{
+      ControlMessageType::kClose, static_cast<uint32_t>(sizeof(CloseBody))};
+  CloseBody body{};
   // Copy at most sizeof - 1 bytes: the buffer stays null-terminated even if
   // the task ID is longer.
-  std::strncpy(message.taskId, key.taskId.c_str(), sizeof(message.taskId) - 1);
-  message.destination = key.destination;
+  std::strncpy(body.taskId, key.taskId.c_str(), sizeof(body.taskId) - 1);
+  body.destination = key.destination;
+
+  std::vector<uint8_t> message(kMaxControlMessageSize);
+  std::memcpy(message.data(), &header, sizeof(header));
+  std::memcpy(message.data() + sizeof(header), &body, sizeof(body));
   return message;
 }
 
-PartitionKey decodeCloseMsg(const CloseMsg& message) {
+std::variant<PartitionKey, std::string> decodeControlMessage(
+    const uint8_t* data,
+    size_t size) {
+  if (size < sizeof(ControlMessageHeader)) {
+    return fmt::format(
+        "Truncated UCX exchange control message: {} bytes, the header has {}",
+        size,
+        sizeof(ControlMessageHeader));
+  }
+  ControlMessageHeader header;
+  std::memcpy(&header, data, sizeof(header));
+
+  if (header.type != ControlMessageType::kClose) {
+    return fmt::format(
+        "Unknown UCX exchange control message type: {}",
+        static_cast<uint32_t>(header.type));
+  }
+  if (header.length != sizeof(CloseBody)) {
+    return fmt::format(
+        "Invalid UCX exchange close message length: {}, expected {}",
+        header.length,
+        sizeof(CloseBody));
+  }
+  if (size - sizeof(header) < header.length) {
+    return fmt::format(
+        "Truncated UCX exchange close message: {} bytes after the header, "
+        "expected {}",
+        size - sizeof(header),
+        header.length);
+  }
+
+  CloseBody body;
+  std::memcpy(&body, data + sizeof(header), sizeof(body));
   // The sender null-terminates, but a corrupt message may not.
   return PartitionKey{
-      std::string(
-          message.taskId, strnlen(message.taskId, sizeof(message.taskId))),
-      message.destination};
+      std::string(body.taskId, strnlen(body.taskId, sizeof(body.taskId))),
+      body.destination};
 }
 
 std::pair<std::shared_ptr<uint8_t>, size_t> MetadataMsg::serialize() {
