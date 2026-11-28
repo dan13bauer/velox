@@ -25,6 +25,7 @@
 #include <folly/futures/Future.h>
 #include <rmm/cuda_stream.hpp>
 #include "velox/common/base/Exceptions.h"
+#include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/Utilities.h"
 #include "velox/experimental/ucx-exchange/IntraNodeTransferRegistry.h"
@@ -112,9 +113,14 @@ UcxExchangeSource::UcxExchangeSource(
       taskId_(taskId),
       partitionKey_(partitionKey),
       partitionKeyHash_(fnv1a_32(partitionKey_.toString())),
+      channelId_(communicator->allocateChannelId()),
       queue_(std::move(queue)),
       sourceId_(sourceId) {
   setState(ReceiverState::Created);
+}
+
+UcxExchangeSource::~UcxExchangeSource() {
+  communicator_->releaseChannelId(channelId_);
 }
 
 /*static*/
@@ -178,8 +184,15 @@ void UcxExchangeSource::process() {
     } break;
     case ReceiverState::WaitingForHandshakeComplete:
       // Waiting for handshake send completion is handled by callback.
+      if (handshakeDeadlineExpired_.load(std::memory_order_acquire)) {
+        onHandshakeTimeout();
+      }
       break;
     case ReceiverState::WaitingForHandshakeResponse:
+      if (handshakeDeadlineExpired_.load(std::memory_order_acquire)) {
+        onHandshakeTimeout();
+        break;
+      }
       // Posts the receive once; its callback handles the HandshakeResponse.
       receiveHandshakeResponse();
       break;
@@ -546,13 +559,15 @@ void UcxExchangeSource::sendHandshake() {
   handshakeReq->taskId[sizeof(handshakeReq->taskId) - 1] = '\0';
   handshakeReq->workerId = communicator_->getWorkerId();
   handshakeReq->protocolVersion = kProtocolVersion;
+  handshakeReq->channelId = channelId_;
 
   VLOG(3) << toString() << " Sending handshake with initial value: "
-          << partitionKey_.toString() << " to server";
+          << partitionKey_.toString() << " on channel " << channelId_
+          << " to server";
 
   // Create the handshake which will register client's existence with the server
   ucxx::AmReceiverCallbackInfo info(
-      communicator_->kAmCallbackOwner, communicator_->kAmCallbackId);
+      communicator_->kAmCallbackOwner, Communicator::kAmCallbackId);
   // Pass handshakeReq as the callback arg to keep the send buffer alive until
   // the async amSend completes. UCXX stores it as shared_ptr<void> but the
   // type-erased deleter still calls ~HandshakeMsg correctly.
@@ -564,6 +579,53 @@ void UcxExchangeSource::sendHandshake() {
           .callbackFunction(completionCallback(&UcxExchangeSource::onHandshake))
           .callbackData(handshakeReq)
           .build();
+  startHandshakeTimer();
+}
+
+void UcxExchangeSource::startHandshakeTimer() {
+  handshakeTimeout_ = std::chrono::milliseconds(
+      cudf_velox::CudfConfig::getInstance().exchangeHandshakeTimeoutMs);
+  // The timer fires on the Timekeeper's thread, so it only sets a flag and
+  // requeues; the Communicator thread acts on it. A timer that cannot be
+  // scheduled leaves the wait unbounded rather than fail the source.
+  std::weak_ptr<UcxExchangeSource> weak = weak_from_this();
+  folly::futures::sleep(handshakeTimeout_)
+      .via(&folly::InlineExecutor::instance())
+      .thenTry([weak](folly::Try<folly::Unit>&& result) {
+        auto self = weak.lock();
+        if (self == nullptr) {
+          return;
+        }
+        if (result.hasException()) {
+          LOG(WARNING) << self->toString()
+                       << " cannot time the handshake response: "
+                       << result.exception().what();
+          return;
+        }
+        const auto state = self->getState();
+        if (state != ReceiverState::WaitingForHandshakeComplete &&
+            state != ReceiverState::WaitingForHandshakeResponse) {
+          return;
+        }
+        self->handshakeDeadlineExpired_.store(true, std::memory_order_release);
+        self->communicator_->addToWorkQueue(self);
+      });
+}
+
+void UcxExchangeSource::onHandshakeTimeout() {
+  VLOG(1) << toString() << " got no handshake response within "
+          << handshakeTimeout_.count() << " ms, sending the close";
+  // The producer's worker may have created a server whose response is lost or
+  // late. The close goes to the producer task's output queue, if there is one,
+  // which releases the destination whether or not that server exists. A
+  // response that arrives later finds the source Done and is ignored.
+  sendClose();
+  end(ChannelOutcome::transportError(formatError(
+      fmt::format(
+          "No handshake response from producer within {} ms,",
+          handshakeTimeout_.count()),
+      "the producer may run an older UCX exchange protocol version")));
+  cleanUp();
 }
 
 void UcxExchangeSource::onHandshake(
@@ -600,7 +662,7 @@ void UcxExchangeSource::getMetadata() {
   // Use kMaxMetaBufSize to support tables with many columns.
   // The sender allocates exact size needed; receiver pre-allocates max.
   auto metadataReq = std::make_shared<std::vector<uint8_t>>(kMaxMetaBufSize);
-  uint64_t metadataTag = getMetadataTag(partitionKeyHash_, sequenceNumber_);
+  uint64_t metadataTag = getMetadataTag(channelId_, sequenceNumber_);
 
   VLOG(3) << toString()
           << " waiting for metadata for chunk: " << sequenceNumber_
@@ -702,7 +764,7 @@ void UcxExchangeSource::onMetadata(
             << " bytes of device memory";
 
     // Initiate the transfer of the actual data from GPU-2-GPU
-    uint64_t dataTag = getDataTag(partitionKeyHash_, sequenceNumber_);
+    uint64_t dataTag = getDataTag(channelId_, sequenceNumber_);
     VLOG(3) << toString() << " waiting for data for chunk: " << sequenceNumber_
             << " using tag: " << std::hex << dataTag << std::dec;
 
@@ -784,10 +846,10 @@ void UcxExchangeSource::receiveHandshakeResponse() {
   }
   responseReceivePosted_ = true;
   // Zero-filled, because UCXX does not report a message shorter than the
-  // buffer: an older server's 8 bytes leave the version at 0.
+  // buffer: a shorter response leaves the version at 0.
   auto responseBuffer =
       std::make_shared<std::array<uint8_t, sizeof(HandshakeResponse)>>();
-  uint64_t responseTag = getHandshakeResponseTag(partitionKeyHash_);
+  uint64_t responseTag = getHandshakeResponseTag(channelId_);
 
   VLOG(3) << toString()
           << " waiting for HandshakeResponse with tag: " << std::hex

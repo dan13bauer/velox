@@ -23,15 +23,18 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstring>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/exec/tests/utils/Ports.h"
 #include "velox/exec/tests/utils/TaskMonitor.h"
+#include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/ucx-exchange/Communicator.h"
 #include "velox/experimental/ucx-exchange/PartitionKey.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeClient.h"
@@ -48,25 +51,60 @@ namespace {
 // UcxExchangeSource connects to the split URL's port + 3.
 constexpr uint16_t kSplitUrlPortOffset{3};
 
-// Returns the tag 'taskId's destination 0 gets its handshake response on.
-uint64_t responseTag(std::string_view taskId) {
-  return getHandshakeResponseTag(
-      fnv1a_32(PartitionKey{std::string(taskId), 0}.toString()));
+// The channel ID that a fake consumer sends in its handshake. The fake peer has
+// its own worker, so no source of the Communicator competes for its tags.
+constexpr uint32_t kChannelId{42};
+
+// Returns the tag on which a producer answers the handshake of a version 0
+// consumer of destination 0 of 'taskId'.
+uint64_t legacyResponseTag(std::string_view taskId) {
+  return getLegacyHandshakeResponseTag(PartitionKey{std::string(taskId), 0});
 }
 
 // Returns the first 'size' bytes of a handshake for destination 0 of 'taskId'
-// that says it runs 'protocolVersion'.
-std::vector<uint8_t>
-makeHandshake(std::string_view taskId, size_t size, uint32_t protocolVersion) {
+// on channel 'channelId' that says it runs 'protocolVersion'.
+std::vector<uint8_t> makeHandshake(
+    std::string_view taskId,
+    uint32_t channelId,
+    size_t size,
+    uint32_t protocolVersion) {
   HandshakeMsg handshake{};
+  handshake.protocolVersion = protocolVersion;
+  handshake.channelId = channelId;
   std::memcpy(
       handshake.taskId,
       taskId.data(),
       std::min(taskId.size(), sizeof(handshake.taskId) - 1));
   handshake.destination = 0;
-  handshake.protocolVersion = protocolVersion;
   const auto* bytes = reinterpret_cast<const uint8_t*>(&handshake);
   return std::vector<uint8_t>(bytes, bytes + size);
+}
+
+// Returns the 272-byte handshake of a version 0 consumer of destination 0 of
+// 'taskId': the task ID at offset 0, the destination at offset 256 and the
+// worker ID at offset 264.
+std::vector<uint8_t> makeLegacyHandshake(std::string_view taskId) {
+  std::vector<uint8_t> handshake(272, 0);
+  std::memcpy(
+      handshake.data(), taskId.data(), std::min<size_t>(taskId.size(), 255));
+  return handshake;
+}
+
+// Returns the channel ID in 'handshake', which a source sent.
+uint32_t channelIdOf(const std::vector<uint8_t>& handshake) {
+  uint32_t channelId{0};
+  std::memcpy(
+      &channelId,
+      handshake.data() + offsetof(HandshakeMsg, channelId),
+      sizeof(channelId));
+  return channelId;
+}
+
+// Returns the task ID in 'handshake', which a source sent.
+std::string taskIdOf(const std::vector<uint8_t>& handshake) {
+  const auto* taskId = reinterpret_cast<const char*>(
+      handshake.data() + offsetof(HandshakeMsg, taskId));
+  return std::string(taskId, strnlen(taskId, sizeof(HandshakeMsg::taskId)));
 }
 
 class UcxProtocolVersionTest : public UcxExchangeTestBase {
@@ -152,8 +190,20 @@ class UcxProtocolVersionTest : public UcxExchangeTestBase {
   }
 };
 
-TEST_F(UcxProtocolVersionTest, olderProducerFailsConsumer) {
-  const std::string taskId{"producer.0.0.0.0"};
+// A producer of version 0 does not know the active-message ID of a version 1
+// handshake: it drops the handshake and never answers. The source fails its
+// consumer after the handshake timeout, and sends its close, since its
+// handshake was sent.
+TEST_F(UcxProtocolVersionTest, silentProducerTimesOut) {
+  auto& config = cudf_velox::CudfConfig::getInstance();
+  const auto previousTimeout = config.exchangeHandshakeTimeoutMs;
+  SCOPE_EXIT {
+    config.exchangeHandshakeTimeoutMs = previousTimeout;
+  };
+  config.exchangeHandshakeTimeoutMs = 200;
+
+  const auto taskId = getUniqueTaskPrefix() + "silentProducer";
+  const PartitionKey key{taskId, 0};
   const auto port = exec::test::Ports::findFreePort();
   ASSERT_GT(port, kSplitUrlPortOffset);
   auto peer = FakeUcxPeer::listen(port);
@@ -161,59 +211,77 @@ TEST_F(UcxProtocolVersionTest, olderProducerFailsConsumer) {
 
   const auto handshake = peer->waitForHandshake(3s);
   ASSERT_EQ(handshake.size(), sizeof(HandshakeMsg));
-  const std::string handshakeTaskId(
-      reinterpret_cast<const char*>(handshake.data()),
-      strnlen(
-          reinterpret_cast<const char*>(handshake.data()),
-          sizeof(HandshakeMsg::taskId)));
-  EXPECT_EQ(handshakeTaskId, taskId);
+  EXPECT_EQ(taskIdOf(handshake), taskId);
 
-  // A producer before version 1 responds with 8 bytes, which hold no version.
-  const std::array<uint8_t, 8> legacyResponse{};
-  ASSERT_EQ(
-      peer->sendTag(
-          responseTag(taskId),
-          legacyResponse.data(),
-          legacyResponse.size(),
-          3s),
-      UCS_OK);
-
-  VELOX_ASSERT_THROW(
-      drain(*client),
-      fmt::format(
-          "UCX exchange peers must run the same protocol version: this worker "
-          "runs 1, producer worker 127.0.0.1:{} runs 0",
-          port));
-  client->close();
-  // The source sends nothing more, not even a close message when its client
-  // closes.
   EXPECT_EQ(
-      peer->receiveTag(
-              getCloseTag(fnv1a_32(PartitionKey{taskId, 0}.toString())),
-              kMaxControlMessageSize,
-              1s)
-          .first,
-      UCS_ERR_TIMED_OUT);
+      drainError(*client),
+      fmt::format(
+          "No handshake response from producer within 200 ms, host "
+          "127.0.0.1:{}, task {}/0: the producer may run an older UCX "
+          "exchange protocol version",
+          port,
+          taskId));
+  const auto [status, bytes] = peer->receiveTag(
+      getCloseTag(fnv1a_32(key.toString())), kMaxControlMessageSize, 3s);
+  ASSERT_EQ(status, UCS_OK);
+  EXPECT_EQ(
+      decodeControlMessage(bytes.data(), bytes.size()),
+      (std::variant<PartitionKey, std::string>{key}));
+  client->close();
 }
 
-TEST_F(UcxProtocolVersionTest, olderConsumerGetsTruncatedResponse) {
+// A consumer of version 0 sends its handshake under the old active-message ID,
+// whose handler only rejects: it answers on the version 0 response tag, fails
+// the producer task and creates no server. The consumer's 8-byte receive of
+// the 16-byte rejection fails with a truncation error, which fails it.
+TEST_F(UcxProtocolVersionTest, olderConsumerIsRejected) {
   const auto taskId = getUniqueTaskPrefix() + "olderConsumer";
+  const PartitionKey key{taskId, 0};
   auto task = makeProducerTask(taskId, pool_.get());
   queueManager()->initializeTask(
       task, core::PartitionedOutputNode::Kind::kPartitioned, 1, 1);
   SCOPE_EXIT {
     queueManager()->removeTask(taskId);
   };
+  // A server would send this chunk.
+  cuda::stream_ref stream{cudaStream_t{cudaStreamDefault}};
+  auto table = makeTable(100, UcxTestData::kTestRowType, stream);
+  auto data =
+      std::make_unique<cudf::packed_columns>(cudf::pack(table->view(), stream));
+  stream.sync();
+  queueManager()->enqueue(taskId, 0, std::move(data), 100);
   {
     auto peer = FakeUcxPeer::connect("127.0.0.1", listenerPort());
-    const auto handshake = makeHandshake(taskId, kLegacyHandshakeSize, 0);
-    peer->sendAm(handshake.data(), handshake.size());
+    const auto handshake = makeLegacyHandshake(taskId);
 
-    // A consumer before version 1 receives 8 bytes. UCX reports the longer
-    // response as a truncation, which fails that consumer.
+    // As a consumer of version 0 receives the response.
+    peer->sendAm(
+        handshake.data(), handshake.size(), Communicator::kLegacyAmCallbackId);
     EXPECT_EQ(
-        peer->receiveTag(responseTag(taskId), 8, 3s).first,
+        peer->receiveTag(legacyResponseTag(taskId), 8, 3s).first,
         UCS_ERR_MESSAGE_TRUNCATED);
+
+    // The whole response.
+    peer->sendAm(
+        handshake.data(), handshake.size(), Communicator::kLegacyAmCallbackId);
+    const auto [status, bytes] = peer->receiveTag(
+        legacyResponseTag(taskId), sizeof(HandshakeResponse), 3s);
+    ASSERT_EQ(status, UCS_OK);
+    std::array<uint8_t, sizeof(HandshakeResponse)> responseBytes{};
+    std::memcpy(responseBytes.data(), bytes.data(), responseBytes.size());
+    const auto response = decodeHandshakeResponse(responseBytes);
+    EXPECT_EQ(response.status, HandshakeStatus::kVersionMismatch);
+    EXPECT_EQ(response.protocolVersion, 1u);
+
+    // No server sends the chunk on the version 0 metadata tag, whose upper
+    // bits are the hash.
+    EXPECT_EQ(
+        peer->receiveTag(
+                getMetadataTag(fnv1a_32(key.toString()), 0),
+                kMaxMetaBufSize,
+                500ms)
+            .first,
+        UCS_ERR_TIMED_OUT);
   }
 
   ASSERT_TRUE(exec::test::TaskMonitor::waitForFailure(*task, 3'000'000));
@@ -235,11 +303,14 @@ TEST_F(UcxProtocolVersionTest, otherVersionIsRejected) {
   };
   {
     auto peer = FakeUcxPeer::connect("127.0.0.1", listenerPort());
-    const auto handshake = makeHandshake(taskId, sizeof(HandshakeMsg), 2);
-    peer->sendAm(handshake.data(), handshake.size());
+    const auto handshake =
+        makeHandshake(taskId, kChannelId, sizeof(HandshakeMsg), 2);
+    peer->sendAm(
+        handshake.data(), handshake.size(), Communicator::kAmCallbackId);
 
-    const auto [status, bytes] =
-        peer->receiveTag(responseTag(taskId), sizeof(HandshakeResponse), 3s);
+    // The rejection comes at once, on the tag of the channel ID.
+    const auto [status, bytes] = peer->receiveTag(
+        getHandshakeResponseTag(kChannelId), sizeof(HandshakeResponse), 3s);
     ASSERT_EQ(status, UCS_OK);
     std::array<uint8_t, sizeof(HandshakeResponse)> responseBytes{};
     std::memcpy(responseBytes.data(), bytes.data(), responseBytes.size());
@@ -254,14 +325,21 @@ TEST_F(UcxProtocolVersionTest, otherVersionIsRejected) {
 
 TEST_F(UcxProtocolVersionTest, shortHandshakeIsDropped) {
   const auto taskId = getUniqueTaskPrefix() + "shortHandshake";
-  {
+  // Shorter than the prefix, and shorter than a version 1 handshake.
+  for (const size_t size : {4, 100}) {
+    SCOPED_TRACE(size);
     auto peer = FakeUcxPeer::connect("127.0.0.1", listenerPort());
-    const auto handshake = makeHandshake(taskId, 100, kProtocolVersion);
-    peer->sendAm(handshake.data(), handshake.size());
+    const auto handshake =
+        makeHandshake(taskId, kChannelId, size, kProtocolVersion);
+    peer->sendAm(
+        handshake.data(), handshake.size(), Communicator::kAmCallbackId);
 
     // The handshake is too short to name its channel, so nothing answers it.
     EXPECT_EQ(
-        peer->receiveTag(responseTag(taskId), sizeof(HandshakeResponse), 1s)
+        peer->receiveTag(
+                getHandshakeResponseTag(kChannelId),
+                sizeof(HandshakeResponse),
+                1s)
             .first,
         UCS_ERR_TIMED_OUT);
   }
@@ -276,19 +354,19 @@ TEST_F(UcxProtocolVersionTest, undecodableMessageFailsConsumer) {
   auto peer = FakeUcxPeer::listen(port);
   auto client = makeClient(port, taskId);
 
-  ASSERT_EQ(peer->waitForHandshake(3s).size(), sizeof(HandshakeMsg));
+  const auto handshake = peer->waitForHandshake(3s);
+  ASSERT_EQ(handshake.size(), sizeof(HandshakeMsg));
+  const auto channelId = channelIdOf(handshake);
   const HandshakeResponse response{};
   ASSERT_EQ(
-      peer->sendTag(responseTag(taskId), &response, sizeof(response), 3s),
+      peer->sendTag(
+          getHandshakeResponseTag(channelId), &response, sizeof(response), 3s),
       UCS_OK);
   std::array<uint8_t, 16> garbage;
   garbage.fill(0xFF);
   ASSERT_EQ(
       peer->sendTag(
-          getMetadataTag(fnv1a_32(PartitionKey{taskId, 0}.toString()), 0),
-          garbage.data(),
-          garbage.size(),
-          3s),
+          getMetadataTag(channelId, 0), garbage.data(), garbage.size(), 3s),
       UCS_OK);
 
   // The whole message, so that it cannot carry the decode error's stack trace.

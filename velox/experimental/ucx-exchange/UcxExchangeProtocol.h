@@ -37,10 +37,13 @@
 
 namespace facebook::velox::ucx_exchange {
 
-// Data and metadata tags are a uint64_t split into 3 fields, most-significant
-// first:
-// - Bits 63..32 (4 bytes): FNV-1a hash of the producing taskId, which is
-//   unique within a cluster.
+// Tags are a uint64_t split into 3 fields, most-significant first:
+// - Bits 63..32 (4 bytes): The channel ID, which the consumer's Communicator
+//   gives each source and the source sends in its handshake. UCX matches tagged
+//   receives per worker, so tags must be unique among all channels whose source
+//   is on the same consumer worker, and no live source on a worker shares its
+//   channel ID with another. The close tag holds the FNV-1a hash of the
+//   partition key instead, which its receive ignores.
 // - Bits 31..24 (1 byte): Operation type (metadata, data, handshake response,
 //   or close).
 // - Bits 23..0  (3 bytes): Sequence number of the chunk exchanged between 2
@@ -59,30 +62,31 @@ inline constexpr uint64_t kOperationTagMask{0x00000000FF000000};
 /// do not exchange data.
 inline constexpr uint32_t kProtocolVersion{1};
 
-/// The size of the handshake before protocol version 1 added its version. An
-/// older peer sends this many bytes.
-inline constexpr size_t kLegacyHandshakeSize{272};
-
 // Implementation of the fowler-noll-vo hash function for 32 bits.
 uint32_t fnv1a_32(std::string_view s);
 
-// Gets the tag used for metadata communication
-// Note: taskHash and sequenceNumber are implicitly converted to 64 bits.
-inline uint64_t getMetadataTag(uint64_t taskHash, uint64_t sequenceNumber) {
-  return (taskHash << 32) | METADATA_TAG | sequenceNumber;
+// Gets the tag used for metadata communication on channel 'channelId'.
+// Note: channelId and sequenceNumber are implicitly converted to 64 bits.
+inline uint64_t getMetadataTag(uint64_t channelId, uint64_t sequenceNumber) {
+  return (channelId << 32) | METADATA_TAG | sequenceNumber;
 }
 
-// Gets the tag used for data communication
-// Note: taskHash and sequenceNumber are implicitly converted to 64 bits.
-inline uint64_t getDataTag(uint64_t taskHash, uint64_t sequenceNumber) {
-  return (taskHash << 32) | DATA_TAG | sequenceNumber;
+// Gets the tag used for data communication on channel 'channelId'.
+// Note: channelId and sequenceNumber are implicitly converted to 64 bits.
+inline uint64_t getDataTag(uint64_t channelId, uint64_t sequenceNumber) {
+  return (channelId << 32) | DATA_TAG | sequenceNumber;
 }
 
-// Gets the tag used for handshake response communication.
-// Note: taskHash is implicitly converted to 64 bits.
-inline uint64_t getHandshakeResponseTag(uint64_t taskHash) {
-  return (taskHash << 32) | HANDSHAKE_RESPONSE_TAG;
+// Gets the tag used for the handshake response on channel 'channelId'.
+// Note: channelId is implicitly converted to 64 bits.
+inline uint64_t getHandshakeResponseTag(uint64_t channelId) {
+  return (channelId << 32) | HANDSHAKE_RESPONSE_TAG;
 }
+
+/// Returns the tag on which a consumer of protocol version 0, which sends no
+/// channel ID, receives the handshake response for 'key': the response tag
+/// with the FNV-1a hash of the partition key in place of the channel ID.
+uint64_t getLegacyHandshakeResponseTag(const PartitionKey& key);
 
 // Gets the tag used for the close message, which a source sends to its server.
 // Note: taskHash is implicitly converted to 64 bits.
@@ -91,30 +95,43 @@ inline uint64_t getCloseTag(uint64_t taskHash) {
 }
 
 /// @brief Request that is sent from the client (UcxExchangeSource) to the
-/// server (UcxExchangeServer) after connection.
+/// server (UcxExchangeServer) after connection, as an active message for
+/// Communicator::kAmCallbackId.
 ///
-/// The handshake establishes the partition key for data exchange.
-/// The workerId identifies the source's Communicator instance (process).
-/// If the server's workerId matches, both are in the same process, enabling
-/// intra-node transfer via IntraNodeTransferRegistry instead of UCXX.
+/// The handshake establishes the partition key for data exchange and the
+/// channel ID of its tags. The workerId identifies the source's Communicator
+/// instance (process). If the server's workerId matches, both are in the same
+/// process, enabling intra-node transfer via IntraNodeTransferRegistry instead
+/// of UCXX.
+///
+/// The version and the channel ID form the prefix that every protocol version
+/// keeps. The fields after it may change with the version, and a server that
+/// reads another version rejects the handshake without interpreting them.
 struct HandshakeMsg {
-  char taskId[256];
-  uint32_t destination;
+  /// The protocol version of the sender.
+  uint32_t protocolVersion{kProtocolVersion};
+  /// The upper 32 bits of the tags of the handshake response, the metadata and
+  /// the data of this channel.
+  uint32_t channelId{0};
+  /// The destination of the producer task that the source reads.
+  uint32_t destination{0};
+  /// Padding for alignment.
+  uint32_t padding{0};
   /// Unique identifier for the source's Communicator instance.
   /// Generated randomly at Communicator startup. The server compares this
   /// against its own workerId to detect same-process (intra-node) transfers.
   uint64_t workerId{0};
-  /// The protocol version of the sender. A server that runs another version
-  /// refuses the handshake. The fields before it keep their offsets from
-  /// version 0.
-  uint32_t protocolVersion{kProtocolVersion};
-  uint32_t reserved{0};
+  /// The producer task, NUL-terminated: a longer task ID is cut.
+  char taskId[256]{};
 };
 
-static_assert(offsetof(HandshakeMsg, destination) == 256);
-static_assert(offsetof(HandshakeMsg, workerId) == 264);
-static_assert(offsetof(HandshakeMsg, protocolVersion) == kLegacyHandshakeSize);
+static_assert(offsetof(HandshakeMsg, protocolVersion) == 0);
+static_assert(offsetof(HandshakeMsg, channelId) == 4);
 static_assert(sizeof(HandshakeMsg) == 280);
+
+/// The bytes of the prefix of every handshake: the version and the channel ID.
+inline constexpr size_t kHandshakePrefixSize{
+    offsetof(HandshakeMsg, channelId) + sizeof(HandshakeMsg::channelId)};
 
 /// Whether the server accepted the handshake.
 enum class HandshakeStatus : uint8_t {

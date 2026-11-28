@@ -43,6 +43,7 @@
 #include <future>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string_view>
 #include <thread>
@@ -209,7 +210,16 @@ class UcxExchangeFocusedTest : public UcxExchangeTestBase {
   // intra-node server publishes to IntraNodeTransferRegistry instead, and
   // nothing reads what it publishes until a poll.
   struct TerminalMetadataSession {
+    ~TerminalMetadataSession() {
+      if (channelId != 0) {
+        Communicator::getInstance()->releaseChannelId(channelId);
+      }
+    }
+
     std::string taskId;
+    // The channel ID of the server's tags, which startServer() allocates as a
+    // source does.
+    uint32_t channelId{0};
     std::shared_ptr<exec::Task> task;
     std::shared_ptr<TestEndpointOwner> owner;
     std::shared_ptr<EndpointRef> endpoint;
@@ -305,11 +315,13 @@ class UcxExchangeFocusedTest : public UcxExchangeTestBase {
       if (session->endpoint == nullptr) {
         return;
       }
+      session->channelId = communicator->allocateChannelId();
       auto server = UcxExchangeServer::create(
           communicator,
           session->endpoint,
           PartitionKey{session->taskId, 0},
-          intraNode);
+          intraNode,
+          session->channelId);
       session->endpoint->addCommElem(server);
       communicator->registerCommElement(server);
       // From Created through ReadyToTransfer and DataReady to the send.
@@ -400,6 +412,28 @@ class UcxExchangeFocusedTest : public UcxExchangeTestBase {
     return nullptr;
   }
 
+  // Returns the number of rows that 'client' receives for consumer 0 until its
+  // stream ends, or std::nullopt if the stream does not end within 5 seconds.
+  static std::optional<int64_t> readAllRows(UcxExchangeClient& client) {
+    int64_t numRows{0};
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline) {
+      bool atEnd{false};
+      ContinueFuture future = ContinueFuture::makeEmpty();
+      auto data = client.next(0, &atEnd, &future);
+      if (data != nullptr) {
+        numRows += data->numRows;
+        continue;
+      }
+      if (atEnd) {
+        return numRows;
+      }
+      std::move(future).wait(std::chrono::milliseconds(100));
+    }
+    return std::nullopt;
+  }
+
   // Returns the URL of destination 0 of 'taskId' on this worker, as a split
   // gives it to UcxExchangeClient::addRemoteTaskId().
   std::string remoteTaskUrl(std::string_view taskId) {
@@ -421,9 +455,7 @@ class UcxExchangeFocusedTest : public UcxExchangeTestBase {
               ->tagRecvBuilder(
                   session->receiveBuffer->data(),
                   session->receiveBuffer->size(),
-                  ucxx::Tag{getMetadataTag(
-                      fnv1a_32(PartitionKey{session->taskId, 0}.toString()),
-                      0)},
+                  ucxx::Tag{getMetadataTag(session->channelId, 0)},
                   ucxx::TagMaskFull)
               .callbackFunction(
                   [weakSession](
@@ -3108,14 +3140,14 @@ TEST_F(
     // The server takes the chunk and posts the sends of its metadata and
     // data.
     startServer(session, /*intraNode=*/false);
-    const auto keyHash = fnv1a_32(PartitionKey{session->taskId, 0}.toString());
+    const auto channelId = session->channelId;
 
     auto metadataBuffer =
         std::make_shared<std::vector<uint8_t>>(kMaxMetaBufSize);
     ASSERT_EQ(
         receive(
             session,
-            getMetadataTag(keyHash, 0),
+            getMetadataTag(channelId, 0),
             metadataBuffer->data(),
             metadataBuffer->size(),
             metadataBuffer),
@@ -3137,14 +3169,18 @@ TEST_F(
     stream.sync();
     EXPECT_EQ(
         receive(
-            session, getDataTag(keyHash, 0), data->data(), data->size(), data),
+            session,
+            getDataTag(channelId, 0),
+            data->data(),
+            data->size(),
+            data),
         UCS_OK);
 
     auto endBuffer = std::make_shared<std::vector<uint8_t>>(kMaxMetaBufSize);
     ASSERT_EQ(
         receive(
             session,
-            getMetadataTag(keyHash, 1),
+            getMetadataTag(channelId, 1),
             endBuffer->data(),
             endBuffer->size(),
             endBuffer),
@@ -3305,6 +3341,67 @@ TEST_F(UcxExchangeFocusedTest, serverEndpointClosedReleasesDestination) {
   EXPECT_TRUE(
       exec::test::TaskMonitor::waitForStateChange(
           *session->task, TaskState::kFinished, 3'000'000));
+}
+
+// UCX matches tagged receives per worker, so the tags of two channels into one
+// consumer worker must differ even when their partition keys hash alike. One
+// consumer waits for its first chunk while the other channel's producer sends
+// its own: tags built from the hash would hand that chunk to the consumer that
+// waited first.
+TEST_F(UcxExchangeFocusedTest, channelsWithEqualHashesKeepTheirData) {
+  // Found by brute force.
+  const std::string waitingTaskId{"collision329599.0.0.0"};
+  const std::string sendingTaskId{"collision532382.0.0.0"};
+  ASSERT_EQ(
+      fnv1a_32(PartitionKey{waitingTaskId, 0}.toString()),
+      fnv1a_32(PartitionKey{sendingTaskId, 0}.toString()));
+
+  auto waitingTask = makeProducerTask(waitingTaskId, pool_.get());
+  auto sendingTask = makeProducerTask(sendingTaskId, pool_.get());
+  for (const auto& task : {waitingTask, sendingTask}) {
+    queueManager()->initializeTask(
+        task,
+        core::PartitionedOutputNode::Kind::kPartitioned,
+        /*numDestinations=*/1,
+        /*numDrivers=*/1);
+  }
+  SCOPE_EXIT {
+    queueManager()->removeTask(waitingTaskId);
+    queueManager()->removeTask(sendingTaskId);
+  };
+  auto makeClient = [&](const std::string& taskId) {
+    auto client = std::make_shared<UcxExchangeClient>(
+        "collidingConsumer", /*destination=*/0, /*numberOfConsumers=*/1);
+    client->addRemoteTaskId(remoteTaskUrl(taskId));
+    client->noMoreRemoteTasks();
+    return client;
+  };
+
+  auto waitingClient = makeClient(waitingTaskId);
+  SCOPE_EXIT {
+    waitingClient->close();
+  };
+  ASSERT_TRUE(waitUntil(
+      [&]() {
+        return waitingClient->queue()->sourceState(0) == SourceState::kOpen;
+      },
+      std::chrono::milliseconds(3'000)));
+  // Gives the source time to post the receive of its first chunk.
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+  queueManager()->enqueue(
+      sendingTaskId, 0, makePackedColumns(100), /*numRows=*/100);
+  queueManager()->noMoreData(sendingTaskId);
+  auto sendingClient = makeClient(sendingTaskId);
+  SCOPE_EXIT {
+    sendingClient->close();
+  };
+  EXPECT_EQ(readAllRows(*sendingClient), 100);
+
+  queueManager()->enqueue(
+      waitingTaskId, 0, makePackedColumns(50), /*numRows=*/50);
+  queueManager()->noMoreData(waitingTaskId);
+  EXPECT_EQ(readAllRows(*waitingClient), 50);
 }
 
 // A consumer that closes after reading part of its stream sends the close
@@ -3538,6 +3635,7 @@ TEST_F(UcxExchangeFocusedTest, closeDuringHandshakeWaitsForResponse) {
     queue->noMoreSources();
     std::weak_ptr<UcxExchangeSource> source;
     std::chrono::steady_clock::time_point closeStart;
+    uint32_t channelId{0};
     {
       auto created = UcxExchangeSource::create(
           "closedConsumer",
@@ -3548,9 +3646,12 @@ TEST_F(UcxExchangeFocusedTest, closeDuringHandshakeWaitsForResponse) {
           queue,
           sourceId);
       source = created;
-      ASSERT_EQ(
-          peer->waitForHandshake(std::chrono::seconds(3)).size(),
-          sizeof(HandshakeMsg));
+      const auto handshake = peer->waitForHandshake(std::chrono::seconds(3));
+      ASSERT_EQ(handshake.size(), sizeof(HandshakeMsg));
+      std::memcpy(
+          &channelId,
+          handshake.data() + offsetof(HandshakeMsg, channelId),
+          sizeof(channelId));
       // As UcxExchangeClient::close() does.
       ASSERT_THAT(queue->close(), testing::ElementsAre(sourceId));
       closeStart = std::chrono::steady_clock::now();
@@ -3563,7 +3664,7 @@ TEST_F(UcxExchangeFocusedTest, closeDuringHandshakeWaitsForResponse) {
       const HandshakeResponse response{};
       ASSERT_EQ(
           peer->sendTag(
-              getHandshakeResponseTag(fnv1a_32(key.toString())),
+              getHandshakeResponseTag(channelId),
               &response,
               sizeof(response),
               std::chrono::seconds(3)),
@@ -3675,12 +3776,24 @@ TEST_F(
       // The handshake stays stalled for a while.
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
       bool handshakeReceived{false};
+      uint32_t channelId{0};
       worker->registerAmReceiverCallback(
           ucxx::AmReceiverCallbackInfo{
               Communicator::getInstance()->kAmCallbackOwner,
-              Communicator::getInstance()->kAmCallbackId},
-          [&](std::shared_ptr<ucxx::Request> /*request*/,
-              ucp_ep_h /*endpoint*/) { handshakeReceived = true; });
+              Communicator::kAmCallbackId},
+          [&](std::shared_ptr<ucxx::Request> request, ucp_ep_h /*endpoint*/) {
+            auto buffer = std::dynamic_pointer_cast<ucxx::Buffer>(
+                request->getRecvBuffer());
+            if (buffer != nullptr &&
+                buffer->getSize() >= sizeof(HandshakeMsg)) {
+              std::memcpy(
+                  &channelId,
+                  static_cast<const uint8_t*>(buffer->data()) +
+                      offsetof(HandshakeMsg, channelId),
+                  sizeof(channelId));
+            }
+            handshakeReceived = true;
+          });
       auto peer = listener->endpointBuilder(connectionRequest)
                       .endpointErrorHandling(errorHandling)
                       .build();
@@ -3706,7 +3819,7 @@ TEST_F(
           peer->tagSendBuilder(
                   response.get(),
                   sizeof(*response),
-                  ucxx::Tag{getHandshakeResponseTag(fnv1a_32(key.toString()))})
+                  ucxx::Tag{getHandshakeResponseTag(channelId)})
               .callbackData(response)
               .build();
       auto message =
@@ -3847,15 +3960,18 @@ TEST_F(UcxExchangeFocusedTest, closeBeforeHandshakeStopsServer) {
       [&]() { return destinationState(taskId) == DestinationState::kReleased; },
       std::chrono::milliseconds(3'000)));
 
+  // The fake consumer has its own worker, so any channel ID is unique there.
+  constexpr uint32_t kChannelId{42};
   HandshakeMsg handshake{};
+  handshake.channelId = kChannelId;
   std::memcpy(
       handshake.taskId,
       taskId.data(),
       std::min(taskId.size(), sizeof(handshake.taskId) - 1));
   handshake.destination = 0;
-  peer->sendAm(&handshake, sizeof(handshake));
+  peer->sendAm(&handshake, sizeof(handshake), Communicator::kAmCallbackId);
   const auto [status, bytes] = peer->receiveTag(
-      getHandshakeResponseTag(keyHash),
+      getHandshakeResponseTag(kChannelId),
       sizeof(HandshakeResponse),
       std::chrono::seconds(3));
   ASSERT_EQ(status, UCS_OK);
@@ -3874,7 +3990,7 @@ TEST_F(UcxExchangeFocusedTest, closeBeforeHandshakeStopsServer) {
   // now.
   EXPECT_EQ(
       peer->receiveTag(
-              getMetadataTag(keyHash, 0),
+              getMetadataTag(kChannelId, 0),
               kMaxMetaBufSize,
               std::chrono::milliseconds(500))
           .first,
@@ -3907,17 +4023,20 @@ TEST_F(
   };
   auto peer = FakeUcxPeer::connect(
       "127.0.0.1", Communicator::getInstance()->getListenerPort());
-  // The handshake opens the destination.
+  // The handshake opens the destination. The fake consumer has its own worker,
+  // so any channel ID is unique there.
+  constexpr uint32_t kChannelId{42};
   HandshakeMsg handshake{};
+  handshake.channelId = kChannelId;
   std::memcpy(
       handshake.taskId,
       taskId.data(),
       std::min(taskId.size(), sizeof(handshake.taskId) - 1));
   handshake.destination = 0;
-  peer->sendAm(&handshake, sizeof(handshake));
+  peer->sendAm(&handshake, sizeof(handshake), Communicator::kAmCallbackId);
   ASSERT_EQ(
       peer->receiveTag(
-              getHandshakeResponseTag(fnv1a_32(key.toString())),
+              getHandshakeResponseTag(kChannelId),
               sizeof(HandshakeResponse),
               std::chrono::seconds(3))
           .first,

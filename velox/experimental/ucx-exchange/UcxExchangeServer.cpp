@@ -100,10 +100,11 @@ UcxExchangeServer::UcxExchangeServer(
     const std::shared_ptr<Communicator> communicator,
     std::shared_ptr<EndpointRef> endpointRef,
     const PartitionKey& key,
-    bool isIntraNodeTransfer)
+    bool isIntraNodeTransfer,
+    uint32_t channelId)
     : CommElement(communicator, endpointRef),
       partitionKey_(key),
-      partitionKeyHash_(fnv1a_32(partitionKey_.toString())),
+      channelId_(channelId),
       isIntraNodeTransfer_(isIntraNodeTransfer),
       queueMgr_(UcxOutputQueueManager::getInstanceRef()) {
   setState(ServerState::Created);
@@ -120,9 +121,10 @@ std::shared_ptr<UcxExchangeServer> UcxExchangeServer::create(
     const std::shared_ptr<Communicator> communicator,
     std::shared_ptr<EndpointRef> endpointRef,
     const PartitionKey& key,
-    bool isIntraNodeTransfer) {
+    bool isIntraNodeTransfer,
+    uint32_t channelId) {
   auto ptr = std::shared_ptr<UcxExchangeServer>(new UcxExchangeServer(
-      communicator, endpointRef, key, isIntraNodeTransfer));
+      communicator, endpointRef, key, isIntraNodeTransfer, channelId));
   std::weak_ptr<UcxExchangeServer> weakServer = ptr;
   // Runs on any thread, possibly before bindReader() returns, so it only marks
   // the server and never touches 'outputQueue_'. process() acts on the mark.
@@ -437,7 +439,7 @@ void UcxExchangeServer::sendData() {
 
     // send metadata.
     uint64_t metadataTag =
-        getMetadataTag(this->partitionKeyHash_, this->sequenceNumber_);
+        getMetadataTag(this->channelId_, this->sequenceNumber_);
     // Use weak_ptr to prevent use-after-free if close() is called during
     // callback
     std::weak_ptr<UcxExchangeServer> weakMeta = weak_from_this();
@@ -493,8 +495,7 @@ void UcxExchangeServer::sendData() {
               << partitionKey_.toString() << ":" << this->sequenceNumber_
               << std::dec << " of size " << bytes_;
 
-      uint64_t dataTag =
-          getDataTag(this->partitionKeyHash_, this->sequenceNumber_);
+      uint64_t dataTag = getDataTag(this->channelId_, this->sequenceNumber_);
       // Use weak_ptr to prevent use-after-free if close() is called during
       // callback
       std::weak_ptr<UcxExchangeServer> weakData = weak_from_this();

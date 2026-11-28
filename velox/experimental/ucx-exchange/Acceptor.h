@@ -28,9 +28,18 @@ namespace facebook::velox::ucx_exchange {
 /// Communicator.
 class Acceptor {
  public:
-  /// Handles an incoming handshake. Runs inside UCX progress, so it throws
-  /// nothing: a handshake it cannot handle is logged and dropped.
+  /// Handles an incoming handshake of protocol version 1 or later, which
+  /// arrives under Communicator::kAmCallbackId. Runs inside UCX progress, so it
+  /// throws nothing: a handshake it cannot handle is logged and dropped.
   static void cStyleAMCallback(
+      std::shared_ptr<ucxx::Request> request,
+      ucp_ep_h ep);
+
+  /// Handles an incoming handshake of protocol version 0, which arrives under
+  /// Communicator::kLegacyAmCallbackId. Rejects it on the response tag of
+  /// version 0 and fails the producer task if it is Active, but creates no
+  /// server. Runs inside UCX progress, so it throws nothing.
+  static void cStyleLegacyAMCallback(
       std::shared_ptr<ucxx::Request> request,
       ucp_ep_h ep);
 
@@ -62,6 +71,12 @@ class Acceptor {
   // Creates a server for a handshake of this protocol version, or refuses a
   // handshake of another version. May throw; cStyleAMCallback() catches.
   static void handleHandshake(
+      const std::shared_ptr<ucxx::Request>& request,
+      ucp_ep_h ep);
+
+  // Refuses a handshake of protocol version 0. May throw;
+  // cStyleLegacyAMCallback() catches.
+  static void handleLegacyHandshake(
       const std::shared_ptr<ucxx::Request>& request,
       ucp_ep_h ep);
 

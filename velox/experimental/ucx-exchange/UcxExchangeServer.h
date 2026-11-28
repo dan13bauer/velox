@@ -58,11 +58,14 @@ class UcxExchangeServer
   /// @param key The partition key identifying the data to serve.
   /// @param isIntraNodeTransfer True if the source is on the same node,
   ///        determined by checking if the peer's IP is in the local IP set.
+  /// @param channelId The channel ID that the source sent in its handshake,
+  ///        the upper 32 bits of the metadata and data tags.
   static std::shared_ptr<UcxExchangeServer> create(
       const std::shared_ptr<Communicator> communicator,
       std::shared_ptr<EndpointRef> endpointRef,
       const PartitionKey& key,
-      bool isIntraNodeTransfer);
+      bool isIntraNodeTransfer,
+      uint32_t channelId);
 
   void process() override;
 
@@ -98,7 +101,8 @@ class UcxExchangeServer
       const std::shared_ptr<Communicator> communicator,
       std::shared_ptr<EndpointRef> endpointRef,
       const PartitionKey& key,
-      bool isIntraNodeTransfer);
+      bool isIntraNodeTransfer,
+      uint32_t channelId);
 
   // @return A shared pointer to itself.
   std::shared_ptr<UcxExchangeServer> getSelfPtr();
@@ -139,8 +143,10 @@ class UcxExchangeServer
   }
 
   const PartitionKey partitionKey_;
-  const uint32_t
-      partitionKeyHash_; // A hash of above, used to create unique tags.
+
+  // The channel ID that the source sent in its handshake, the upper 32 bits of
+  // the metadata and data tags.
+  const uint32_t channelId_;
 
   // True if server and source are on the same node (determined by checking
   // if peer's actual IP is in the local IP set). When true, data is passed

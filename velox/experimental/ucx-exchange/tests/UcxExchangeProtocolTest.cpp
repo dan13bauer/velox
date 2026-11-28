@@ -61,14 +61,34 @@ void put(std::vector<uint8_t>& bytes, size_t offset, T value) {
   std::memcpy(bytes.data() + offset, &value, sizeof(value));
 }
 
-TEST(UcxExchangeProtocolTest, handshakeKeepsLegacyPrefix) {
-  EXPECT_EQ(offsetof(HandshakeMsg, taskId), 0);
-  EXPECT_EQ(offsetof(HandshakeMsg, destination), 256);
-  EXPECT_EQ(offsetof(HandshakeMsg, workerId), 264);
-  EXPECT_EQ(offsetof(HandshakeMsg, protocolVersion), 272);
-  EXPECT_EQ(sizeof(HandshakeMsg), 280);
-  EXPECT_EQ(kLegacyHandshakeSize, offsetof(HandshakeMsg, protocolVersion));
+TEST(UcxExchangeProtocolTest, handshakePrefixIsFrozen) {
+  // Every protocol version starts its handshake with these two fields.
+  EXPECT_EQ(offsetof(HandshakeMsg, protocolVersion), 0);
+  EXPECT_EQ(offsetof(HandshakeMsg, channelId), 4);
   EXPECT_EQ(HandshakeMsg{}.protocolVersion, kProtocolVersion);
+
+  HandshakeMsg sent{};
+  sent.channelId = 0xA1B2C3D4;
+  sent.destination = 17;
+  sent.workerId = 0x0102030405060708;
+  std::strncpy(sent.taskId, "query.1.2.3", sizeof(sent.taskId) - 1);
+  std::vector<uint8_t> bytes(sizeof(sent));
+  std::memcpy(bytes.data(), &sent, sizeof(sent));
+
+  uint32_t version{0};
+  std::memcpy(&version, bytes.data(), sizeof(version));
+  EXPECT_EQ(version, kProtocolVersion);
+  uint32_t channelId{0};
+  std::memcpy(&channelId, bytes.data() + 4, sizeof(channelId));
+  EXPECT_EQ(channelId, 0xA1B2C3D4);
+
+  HandshakeMsg received{};
+  std::memcpy(&received, bytes.data(), bytes.size());
+  EXPECT_EQ(received.protocolVersion, kProtocolVersion);
+  EXPECT_EQ(received.channelId, 0xA1B2C3D4);
+  EXPECT_EQ(received.destination, 17);
+  EXPECT_EQ(received.workerId, 0x0102030405060708);
+  EXPECT_STREQ(received.taskId, "query.1.2.3");
 }
 
 TEST(UcxExchangeProtocolTest, handshakeResponseIsSixteenBytes) {
@@ -108,6 +128,24 @@ TEST(UcxExchangeProtocolTest, closeTagUsesTheCloseOperation) {
   EXPECT_NE(tag, getHandshakeResponseTag(taskHash));
   EXPECT_NE(tag, getMetadataTag(taskHash, 0));
   EXPECT_NE(tag, getDataTag(taskHash, 0));
+}
+
+TEST(UcxExchangeProtocolTest, channelTagsCarryTheChannelId) {
+  const uint32_t channelId = 0xFEDCBA98;
+  EXPECT_EQ(
+      getHandshakeResponseTag(channelId),
+      0xFEDCBA98'00000000 | HANDSHAKE_RESPONSE_TAG);
+  EXPECT_EQ(
+      getMetadataTag(channelId, 5), 0xFEDCBA98'00000000 | METADATA_TAG | 5);
+  EXPECT_EQ(getDataTag(channelId, 5), 0xFEDCBA98'00000000 | DATA_TAG | 5);
+}
+
+TEST(UcxExchangeProtocolTest, legacyResponseTagCarriesTheKeyHash) {
+  // A consumer of version 0 receives its response on this tag.
+  const PartitionKey key{"query.1.2.3", 4};
+  EXPECT_EQ(
+      getLegacyHandshakeResponseTag(key),
+      (uint64_t{fnv1a_32("query.1.2.3/4")} << 32) | HANDSHAKE_RESPONSE_TAG);
 }
 
 TEST(UcxExchangeProtocolTest, chunkRoundTrips) {

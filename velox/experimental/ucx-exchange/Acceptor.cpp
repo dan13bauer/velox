@@ -17,6 +17,7 @@
 
 #include <fmt/format.h>
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 
 #include "velox/experimental/cudf/CudfConfig.h"
@@ -30,16 +31,50 @@ namespace facebook::velox::ucx_exchange {
 
 namespace {
 
-// Sends 'response' to the source of 'key' over 'epRef'. Does not wait for the
-// send to complete. A send that is lost reports the destination's consumer
-// gone through 'communicator'.
+// The handshake of protocol version 0, which the reject-only handler reads.
+struct LegacyHandshakeMsg {
+  char taskId[256];
+  uint32_t destination;
+  uint32_t padding;
+  uint64_t workerId;
+};
+
+static_assert(offsetof(LegacyHandshakeMsg, destination) == 256);
+static_assert(offsetof(LegacyHandshakeMsg, workerId) == 264);
+static_assert(sizeof(LegacyHandshakeMsg) == 272);
+
+// Returns the received bytes of a handshake, or nullptr after logging why the
+// handshake is dropped.
+std::shared_ptr<ucxx::Buffer> receivedHandshake(
+    const std::shared_ptr<ucxx::Request>& request) {
+  if (request == nullptr || !request->isCompleted()) {
+    LOG(ERROR) << "Dropping a UCX exchange handshake without a completed "
+                  "request";
+    return nullptr;
+  }
+  auto buffer =
+      std::dynamic_pointer_cast<ucxx::Buffer>(request->getRecvBuffer());
+  if (buffer == nullptr) {
+    LOG(ERROR) << "Dropping a UCX exchange handshake without a receive buffer";
+  }
+  return buffer;
+}
+
+// Returns the partition key of a received task ID, which need not end in a NUL.
+PartitionKey makeKey(const char (&taskId)[256], uint32_t destination) {
+  return PartitionKey{
+      std::string(taskId, strnlen(taskId, sizeof(taskId))), destination};
+}
+
+// Sends 'response' to the source of 'key' over 'epRef', with 'responseTag'.
+// Does not wait for the send to complete. A send that is lost reports the
+// destination's consumer gone through 'communicator'.
 void sendHandshakeResponse(
     const std::shared_ptr<Communicator>& communicator,
     const std::shared_ptr<EndpointRef>& epRef,
     const PartitionKey& key,
+    uint64_t responseTag,
     std::shared_ptr<HandshakeResponse> response) {
-  const uint64_t responseTag =
-      getHandshakeResponseTag(fnv1a_32(key.toString()));
   VLOG(3) << "Sending HandshakeResponse to " << key.toString()
           << " status=" << static_cast<int>(response->status)
           << " isIntraNodeTransfer=" << response->isIntraNodeTransfer
@@ -75,6 +110,33 @@ void sendHandshakeResponse(
           .build();
 }
 
+// Refuses the handshake of 'key' from a consumer worker that runs
+// 'peerVersion': sends a response that names this worker's version with
+// 'responseTag', logs the mismatch and fails the producer task if it is Active
+// on this worker. Creates no server.
+void rejectHandshake(
+    const std::shared_ptr<Communicator>& communicator,
+    const std::shared_ptr<EndpointRef>& epRef,
+    const PartitionKey& key,
+    uint64_t responseTag,
+    uint32_t peerVersion) {
+  auto response = std::make_shared<HandshakeResponse>();
+  response->status = HandshakeStatus::kVersionMismatch;
+  sendHandshakeResponse(communicator, epRef, key, responseTag, response);
+  std::string error = fmt::format(
+      "UCX exchange peers must run the same protocol version: this worker "
+      "runs {}, consumer worker {} runs {}",
+      kProtocolVersion,
+      epRef->getPeerIp(),
+      peerVersion);
+  LOG(ERROR) << error << ". Task: " << key.toString();
+  // Task::setError() terminates the task synchronously, which must not happen
+  // inside UCX progress.
+  communicator->postToLoop([taskId = key.taskId, error = std::move(error)] {
+    UcxOutputQueueManager::getInstanceRef()->failTask(taskId, error);
+  });
+}
+
 } // namespace
 
 /*static*/
@@ -89,27 +151,31 @@ void Acceptor::cStyleAMCallback(
 }
 
 /*static*/
+void Acceptor::cStyleLegacyAMCallback(
+    std::shared_ptr<ucxx::Request> request,
+    ucp_ep_h ep) {
+  try {
+    handleLegacyHandshake(request, ep);
+  } catch (const std::exception& e) {
+    LOG(ERROR) << "Cannot handle a UCX exchange handshake of version 0: "
+               << e.what();
+  }
+}
+
+/*static*/
 void Acceptor::handleHandshake(
     const std::shared_ptr<ucxx::Request>& request,
     ucp_ep_h ep) {
-  if (request == nullptr || !request->isCompleted()) {
-    LOG(ERROR) << "Dropping a UCX exchange handshake without a completed "
-                  "request";
-    return;
-  }
-  auto buffer =
-      std::dynamic_pointer_cast<ucxx::Buffer>(request->getRecvBuffer());
+  auto buffer = receivedHandshake(request);
   if (buffer == nullptr) {
-    LOG(ERROR) << "Dropping a UCX exchange handshake without a receive buffer";
     return;
   }
   const size_t size = buffer->getSize();
-  // A peer of an older protocol version sends kLegacyHandshakeSize bytes, which
-  // hold every field up to workerId. A shorter handshake cannot name its
-  // channel, so there is no one to answer.
-  if (size < kLegacyHandshakeSize) {
-    LOG(ERROR) << "Dropping a UCX exchange handshake shorter than "
-               << kLegacyHandshakeSize << " bytes: " << size;
+  // Without the prefix, there is no channel to answer.
+  if (size < kHandshakePrefixSize) {
+    LOG(ERROR) << "Dropping a UCX exchange handshake shorter than its prefix "
+                  "of "
+               << kHandshakePrefixSize << " bytes: " << size;
     return;
   }
 
@@ -123,34 +189,27 @@ void Acceptor::handleHandshake(
   // Copy no more than was received. The copy is aligned, unlike the buffer.
   HandshakeMsg handshake{};
   std::memcpy(&handshake, buffer->data(), std::min(size, sizeof(handshake)));
-  // A handshake before version 1 ends before its version field.
-  const uint32_t peerVersion =
-      size < sizeof(HandshakeMsg) ? 0 : handshake.protocolVersion;
-  // The task ID need not end in a NUL.
-  const PartitionKey key{
-      std::string(
-          handshake.taskId,
-          strnlen(handshake.taskId, sizeof(handshake.taskId))),
-      handshake.destination};
+  const uint64_t responseTag = getHandshakeResponseTag(handshake.channelId);
 
-  if (peerVersion != kProtocolVersion) {
-    auto response = std::make_shared<HandshakeResponse>();
-    response->status = HandshakeStatus::kVersionMismatch;
-    sendHandshakeResponse(communicator, epRef, key, std::move(response));
-    std::string error = fmt::format(
-        "UCX exchange peers must run the same protocol version: this worker "
-        "runs {}, consumer worker {} runs {}",
-        kProtocolVersion,
-        epRef->getPeerIp(),
-        peerVersion);
-    LOG(ERROR) << error << ". Task: " << key.toString();
-    // Task::setError() terminates the task synchronously, which must not
-    // happen inside UCX progress.
-    communicator->postToLoop([taskId = key.taskId, error = std::move(error)] {
-      UcxOutputQueueManager::getInstanceRef()->failTask(taskId, error);
-    });
+  if (handshake.protocolVersion != kProtocolVersion) {
+    // Only the prefix is common to all versions. The task ID is read with
+    // this version's layout only to fail the producer task; one that another
+    // layout garbles names no task.
+    rejectHandshake(
+        communicator,
+        epRef,
+        makeKey(handshake.taskId, handshake.destination),
+        responseTag,
+        handshake.protocolVersion);
     return;
   }
+  // A handshake too short to name its partition has no producer to serve it.
+  if (size < sizeof(HandshakeMsg)) {
+    LOG(ERROR) << "Dropping a UCX exchange handshake shorter than "
+               << sizeof(HandshakeMsg) << " bytes: " << size;
+    return;
+  }
+  const PartitionKey key = makeKey(handshake.taskId, handshake.destination);
 
   // Determine if this is an intra-process transfer by comparing the source's
   // workerId with our Communicator's workerId. A match means both source and
@@ -176,8 +235,8 @@ void Acceptor::handleHandshake(
     }
   }
 
-  auto exchangeServer =
-      UcxExchangeServer::create(communicator, epRef, key, isIntraNodeTransfer);
+  auto exchangeServer = UcxExchangeServer::create(
+      communicator, epRef, key, isIntraNodeTransfer, handshake.channelId);
 
   // Add this exchangeServer to the endpoint reference.
   epRef->addCommElem(exchangeServer);
@@ -194,7 +253,45 @@ void Acceptor::handleHandshake(
   auto response = std::make_shared<HandshakeResponse>();
   response->status = HandshakeStatus::kAccepted;
   response->isIntraNodeTransfer = exchangeServer->isIntraNodeTransfer();
-  sendHandshakeResponse(communicator, epRef, key, std::move(response));
+  sendHandshakeResponse(
+      communicator, epRef, key, responseTag, std::move(response));
+}
+
+/*static*/
+void Acceptor::handleLegacyHandshake(
+    const std::shared_ptr<ucxx::Request>& request,
+    ucp_ep_h ep) {
+  auto buffer = receivedHandshake(request);
+  if (buffer == nullptr) {
+    return;
+  }
+  const size_t size = buffer->getSize();
+  if (size < sizeof(LegacyHandshakeMsg)) {
+    LOG(ERROR) << "Dropping a UCX exchange handshake of version 0 shorter "
+                  "than "
+               << sizeof(LegacyHandshakeMsg) << " bytes: " << size;
+    return;
+  }
+
+  std::shared_ptr<Communicator> communicator = Communicator::getInstance();
+  auto epRef = communicator->findEndpointRefByHandle(ep);
+  if (epRef == nullptr) {
+    LOG(ERROR) << "Dropping a UCX exchange handshake from an unknown endpoint";
+    return;
+  }
+
+  // The copy is aligned, unlike the buffer.
+  LegacyHandshakeMsg handshake{};
+  std::memcpy(&handshake, buffer->data(), sizeof(handshake));
+  const auto key = makeKey(handshake.taskId, handshake.destination);
+  // A version 0 source receives its response on the tag of the hash of its
+  // partition key, and its 8-byte receive of the 16-byte response fails.
+  rejectHandshake(
+      communicator,
+      epRef,
+      key,
+      getLegacyHandshakeResponseTag(key),
+      /*peerVersion=*/0);
 }
 
 void Acceptor::registerEndpointRef(

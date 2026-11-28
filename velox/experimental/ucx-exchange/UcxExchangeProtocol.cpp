@@ -31,6 +31,10 @@ uint32_t fnv1a_32(std::string_view s) {
   return hash;
 }
 
+uint64_t getLegacyHandshakeResponseTag(const PartitionKey& key) {
+  return (uint64_t{fnv1a_32(key.toString())} << 32) | HANDSHAKE_RESPONSE_TAG;
+}
+
 namespace {
 
 std::shared_ptr<uint8_t> allocateMessage(uint32_t totalSize) {

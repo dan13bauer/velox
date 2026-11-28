@@ -183,10 +183,15 @@ void Communicator::run() {
           ->listenerBuilder(port_, Communicator::cStyleListenerCallback, this)
           .build();
 
-  // Setup the active message callback that handles the
-  // initial handshake and creates the senders.
-  ucxx::AmReceiverCallbackInfo info(kAmCallbackOwner, kAmCallbackId);
-  worker_->registerAmReceiverCallback(info, &Acceptor::cStyleAMCallback);
+  // Set up the active message callbacks that handle the handshakes: the one
+  // of this protocol version creates the servers, and the one of version 0
+  // only rejects.
+  worker_->registerAmReceiverCallback(
+      ucxx::AmReceiverCallbackInfo(kAmCallbackOwner, kAmCallbackId),
+      &Acceptor::cStyleAMCallback);
+  worker_->registerAmReceiverCallback(
+      ucxx::AmReceiverCallbackInfo(kAmCallbackOwner, kLegacyAmCallbackId),
+      &Acceptor::cStyleLegacyAMCallback);
 
   postCloseReceive();
   // Every exit, also by an exception, cancels the receive while the worker
@@ -544,6 +549,21 @@ std::shared_ptr<EndpointRef> Communicator::findEndpointRefByHandle(
 
 bool Communicator::hasPendingCloseReceive() const {
   return closeReceive_ != nullptr && !closeReceive_->isCompleted();
+}
+
+uint32_t Communicator::allocateChannelId() {
+  std::lock_guard<std::mutex> lock(channelIdMutex_);
+  for (;;) {
+    const uint32_t channelId = nextChannelId_++;
+    if (channelId != 0 && channelIdsInUse_.insert(channelId).second) {
+      return channelId;
+    }
+  }
+}
+
+void Communicator::releaseChannelId(uint32_t channelId) {
+  std::lock_guard<std::mutex> lock(channelIdMutex_);
+  channelIdsInUse_.erase(channelId);
 }
 
 const std::string& Communicator::getCoordinatorUrl() {

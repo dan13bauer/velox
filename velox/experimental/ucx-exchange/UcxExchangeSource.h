@@ -78,7 +78,8 @@ class UcxExchangeSource
 
   VELOX_DECLARE_EMBEDDED_ENUM_NAME(ReceiverState);
 
-  virtual ~UcxExchangeSource() = default;
+  /// Makes the source's channel ID free for reuse.
+  ~UcxExchangeSource() override;
 
   /// Creates a UCX exchange source and registers it with the Communicator,
   /// which may run it at once.
@@ -194,8 +195,19 @@ class UcxExchangeSource
   // @brief Sets the endpoint for this receiver.
   void setEndpoint(std::shared_ptr<EndpointRef> endpointRef);
 
-  // @brief Sends a handshake request to the server. The endpoint must exist.
+  // @brief Sends a handshake request to the server and starts the handshake
+  // timer. The endpoint must exist.
   void sendHandshake();
+
+  // Sets 'handshakeDeadlineExpired_' and requeues the source once
+  // CudfConfig::exchangeHandshakeTimeoutMs has passed, if the source is still
+  // in the handshake then.
+  void startHandshakeTimer();
+
+  // Ends a source that got no handshake response within 'handshakeTimeout_'
+  // with a transport error. Sends the close message, since the handshake was
+  // sent, and cleans up.
+  void onHandshakeTimeout();
 
   // @brief Called by the transport layer when handshake is completed
   // @param status indication by transport layer of transfer status
@@ -299,8 +311,13 @@ class UcxExchangeSource
   const std::string taskId_;
 
   const PartitionKey partitionKey_;
-  const uint32_t
-      partitionKeyHash_; // A hash of above, used to create unique tags.
+  // The FNV-1a hash of 'partitionKey_', the upper 32 bits of the close tag,
+  // which the producer's receive ignores.
+  const uint32_t partitionKeyHash_;
+  // The upper 32 bits of the tags of the handshake response, the metadata and
+  // the data, which no other live source on this worker uses. Sent in the
+  // handshake.
+  const uint32_t channelId_;
 
   std::atomic<ReceiverState> state_;
 
@@ -315,6 +332,12 @@ class UcxExchangeSource
   // Set kCloseTimeout after close(): a source still in the handshake then
   // ends, and sends the close message if its handshake was sent.
   std::atomic<bool> closeDeadlineExpired_{false};
+  // How long the source waits for the handshake response. Set when the
+  // handshake is sent. Used only on the Communicator thread.
+  std::chrono::milliseconds handshakeTimeout_{0};
+  // Set 'handshakeTimeout_' after the handshake was sent: a source that is not
+  // closed and is still in the handshake then ends.
+  std::atomic<bool> handshakeDeadlineExpired_{false};
 
   // True if the server detected that this source is on the same node.
   // Set from the isIntraNodeTransfer flag in HandshakeResponse, which the

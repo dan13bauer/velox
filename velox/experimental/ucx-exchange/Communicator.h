@@ -15,6 +15,7 @@
  */
 #pragma once
 
+#include <folly/container/F14Set.h>
 #include <ucxx/api.h>
 #include <chrono>
 #include <cstdint>
@@ -55,7 +56,12 @@ struct HostPort {
 class Communicator {
  public:
   const ucxx::AmReceiverCallbackOwnerType kAmCallbackOwner = "velox";
-  const ucxx::AmReceiverCallbackIdType kAmCallbackId = 123;
+  /// The active-message ID of the handshake from protocol version 1 on. A
+  /// worker of version 0 does not know it and drops the handshake.
+  static constexpr ucxx::AmReceiverCallbackIdType kAmCallbackId{124};
+  /// The active-message ID of the handshake of protocol version 0, whose
+  /// handler only rejects.
+  static constexpr ucxx::AmReceiverCallbackIdType kLegacyAmCallbackId{123};
 
   /// @brief Method to initialize the communicator and get a reference to it.
   /// @param port The port to listen on.
@@ -132,6 +138,17 @@ class Communicator {
   /// inside UCX progress, such as Task::setError(), which terminates the task
   /// synchronously.
   void postToLoop(std::function<void()> action);
+
+  /// Returns a channel ID that no live source on this worker uses, for the
+  /// tags of a new source's channel. IDs come from a 32-bit counter that skips
+  /// the IDs in use and 0, so an ID returns only after 2^32 allocations, and a
+  /// stale message for a closed source does not reach a new one. Safe to call
+  /// from any thread.
+  uint32_t allocateChannelId();
+
+  /// Makes 'channelId', which allocateChannelId() returned, free for reuse.
+  /// Safe to call from any thread.
+  void releaseChannelId(uint32_t channelId);
 
   /// Returns the URL of the coordinator.
   [[nodiscard]] const std::string& getCoordinatorUrl();
@@ -277,6 +294,15 @@ class Communicator {
   // The one receive of every close message on this worker. Used only on the
   // Communicator thread.
   std::shared_ptr<ucxx::Request> closeReceive_;
+
+  // Protects nextChannelId_ and channelIdsInUse_.
+  std::mutex channelIdMutex_;
+
+  // The next channel ID to try.
+  uint32_t nextChannelId_{1};
+
+  // The channel IDs of the live sources on this worker.
+  folly::F14FastSet<uint32_t> channelIdsInUse_;
 
   // Heartbeat state for diagnostic logging.
   std::chrono::steady_clock::time_point lastHeartbeat_{
