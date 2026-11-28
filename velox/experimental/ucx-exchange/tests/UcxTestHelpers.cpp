@@ -21,6 +21,7 @@
 #include <cudf/strings/detail/utilities.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/utilities/memory_resource.hpp>
+#include <folly/executors/CPUThreadPoolExecutor.h>
 #include <rmm/device_buffer.hpp>
 
 using namespace facebook::velox;
@@ -28,6 +29,17 @@ using namespace facebook::velox::exec;
 using namespace facebook::velox::core;
 
 namespace facebook::velox::ucx_exchange {
+
+namespace {
+// Drives every producer task that the helpers below create. QueryCtx keeps a
+// raw pointer to its executor, so one executor lives as long as the test
+// binary and no task holds a dangling one.
+folly::Executor* testExecutor() {
+  static const auto executor = std::make_shared<folly::CPUThreadPoolExecutor>(
+      std::thread::hardware_concurrency());
+  return executor.get();
+}
+} // namespace
 
 std::shared_ptr<Task> createSourceTask(
     std::string_view taskId,
@@ -55,16 +67,12 @@ std::shared_ptr<Task> createSourceTask(
   auto planFragment =
       exec::test::PlanBuilder().values({rowVector}).planFragment();
 
-  std::shared_ptr<folly::Executor> executor(
-      std::make_shared<folly::CPUThreadPoolExecutor>(
-          std::thread::hardware_concurrency()));
-
   std::unordered_map<std::string, std::string> configSettings{
       {velox::core::QueryConfig::kMaxOutputBufferSize,
        std::to_string(kMaxOutputBufferSize)}};
 
   auto queryCtx = core::QueryCtx::create(
-      executor.get(), core::QueryConfig(std::move(configSettings)));
+      testExecutor(), core::QueryConfig(std::move(configSettings)));
 
   auto task = Task::create(
       std::string{taskId},
@@ -133,17 +141,13 @@ std::shared_ptr<Task> createPartitionedOutputTask(
           .partitionedOutput(partitionKeys, numPartitions, replicateNullsAndAny)
           .planFragment();
 
-  std::shared_ptr<folly::Executor> executor(
-      std::make_shared<folly::CPUThreadPoolExecutor>(
-          std::thread::hardware_concurrency()));
-
   std::unordered_map<std::string, std::string> configSettings{
       {velox::core::QueryConfig::kMaxOutputBufferSize,
        std::to_string(kMaxOutputBufferSize)}};
   configSettings.insert(extraConfig.begin(), extraConfig.end());
 
   auto queryCtx = core::QueryCtx::create(
-      executor.get(), core::QueryConfig(std::move(configSettings)));
+      testExecutor(), core::QueryConfig(std::move(configSettings)));
 
   auto task = Task::create(
       std::string{taskId},
@@ -157,7 +161,8 @@ std::shared_ptr<Task> createPartitionedOutputTask(
 
 std::shared_ptr<Task> makeProducerTask(
     const std::string& taskId,
-    memory::MemoryPool* pool) {
+    memory::MemoryPool* pool,
+    folly::Executor* executor) {
   const auto& rowType = UcxTestData::kTestRowType;
   std::vector<VectorPtr> columns;
   for (const auto& type : rowType->children()) {
@@ -177,9 +182,9 @@ std::shared_ptr<Task> makeProducerTask(
                               std::string{core::TransportKind::kUcx})
                           .planFragment();
 
-  // The task is never started, so it needs no executor.
+  // The task is never started, but a failure posts setError() to the executor.
   auto queryCtx = core::QueryCtx::create(
-      nullptr,
+      executor != nullptr ? executor : testExecutor(),
       core::QueryConfig(std::unordered_map<std::string, std::string>{}));
   return Task::create(
       taskId,

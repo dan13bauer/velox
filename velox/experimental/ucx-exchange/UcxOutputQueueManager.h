@@ -156,10 +156,19 @@ class UcxOutputQueueManager : public exec::OutputBufferManager {
   bool canUseIntraNode(std::string_view taskId);
 
   /// Fails the producer task 'taskId' with 'error' if its output queue is
-  /// Active on this worker; otherwise only logs 'error'. Calls Task::setError()
-  /// with no lock held. Task::setError() terminates the task synchronously, so
-  /// this must not be called inside a UCX callback.
+  /// Active on this worker; otherwise only logs 'error'. Calls
+  /// failTaskOnExecutor() with no lock held.
   void failTask(std::string_view taskId, std::string_view error);
+
+  /// Posts Task::setError(error) to the executor of the task's query and
+  /// returns, so that the task's teardown, which Task::setError() runs
+  /// synchronously, does not run on the caller's thread, such as the
+  /// Communicator thread. The posted function holds 'task'. A producer
+  /// task runs in parallel mode, so its query has an executor; without one this
+  /// only logs 'error', as a failure here must not throw inside a UCX callback.
+  static void failTaskOnExecutor(
+      std::shared_ptr<exec::Task> task,
+      std::string error);
 
   /// @brief Makes the task's output queue Removed, creating it if absent, so
   /// that a later reader finds the removal. Reads the task's final state and

@@ -19,15 +19,18 @@
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
 #include <folly/Executor.h>
+#include <folly/synchronization/Baton.h>
 #include <folly/synchronization/EventCount.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <rmm/device_buffer.hpp>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <future>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <thread>
 #include <type_traits>
@@ -38,6 +41,7 @@
 #include "velox/exec/ExchangeTransportRegistry.h"
 #include "velox/exec/OutputTransportRegistry.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
+#include "velox/exec/tests/utils/TaskMonitor.h"
 #include "velox/experimental/ucx-exchange/IntraNodeTransferRegistry.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeRegistration.h"
 #include "velox/experimental/ucx-exchange/tests/UcxTestHelpers.h"
@@ -84,6 +88,56 @@ testing::Matcher<const ReaderStep&> isProducerError(
                   "kind", &ChannelOutcome::kind, OutcomeKind::kProducerError),
               testing::Field("error", &ChannelOutcome::error, error))));
 }
+
+// Runs each added function on a thread of its own, once the test opens the
+// gate, and records that thread. Joins the threads on destruction.
+class RecordingExecutor : public folly::Executor {
+ public:
+  ~RecordingExecutor() override {
+    openGate();
+    for (auto& thread : threads_) {
+      thread.join();
+    }
+  }
+
+  void add(folly::Func function) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++numAdds_;
+    threads_.emplace_back([this, function = std::move(function)]() mutable {
+      gate_.wait();
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        runThreadIds_.push_back(std::this_thread::get_id());
+      }
+      function();
+    });
+  }
+
+  // Lets the added functions run. Safe to call more than once.
+  void openGate() {
+    if (!gateOpened_.exchange(true)) {
+      gate_.post();
+    }
+  }
+
+  int numAdds() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return numAdds_;
+  }
+
+  std::vector<std::thread::id> runThreadIds() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return runThreadIds_;
+  }
+
+ private:
+  std::mutex mutex_;
+  folly::Baton<> gate_;
+  std::atomic<bool> gateOpened_{false};
+  int numAdds_{0};
+  std::vector<std::thread> threads_;
+  std::vector<std::thread::id> runThreadIds_;
+};
 
 // Returns a reader that stores its one step in 'step'.
 ReaderCallback storeStep(std::optional<ReaderStep>& step) {
@@ -2036,6 +2090,35 @@ TEST_F(UcxOutputQueueManagerTest, removalAfterSendFailureReportsProducerError) {
               "Failed to send to consumer over UCX, task " + taskId +
               ": Injected send failure")));
   registry->clearCancelledTask(taskId);
+}
+
+// failTask() posts Task::setError() to the producer task's executor and
+// returns, so that the task's teardown does not run on the Communicator thread.
+TEST_F(UcxOutputQueueManagerTest, failTaskRunsOnTaskExecutor) {
+  const std::string taskId = "failTaskOnExecutor";
+  RecordingExecutor executor;
+  auto task = makeProducerTask(taskId, pool_.get(), &executor);
+  queueManager_->removeTask(taskId);
+  queueManager_->initializeTask(
+      task, core::PartitionedOutputNode::Kind::kPartitioned, 1, 1);
+
+  queueManager_->failTask(taskId, "Injected version mismatch");
+
+  // The executor holds the post, so nothing ran on this thread.
+  EXPECT_EQ(executor.numAdds(), 1);
+  EXPECT_EQ(task->state(), TaskState::kRunning);
+  EXPECT_THAT(executor.runThreadIds(), testing::IsEmpty());
+
+  executor.openGate();
+  ASSERT_TRUE(exec::test::TaskMonitor::waitForFailure(*task, 3'000'000));
+  EXPECT_EQ(task->state(), TaskState::kFailed);
+  EXPECT_THAT(
+      task->errorMessage(), testing::HasSubstr("Injected version mismatch"));
+  EXPECT_EQ(executor.numAdds(), 1);
+  const auto runThreadIds = executor.runThreadIds();
+  ASSERT_EQ(runThreadIds.size(), 1);
+  EXPECT_NE(runThreadIds[0], std::this_thread::get_id());
+  queueManager_->removeTask(taskId);
 }
 
 // The release callback runs outside the manager's and the output queue's locks,

@@ -170,8 +170,8 @@ void rejectLegacyHandshake(
       communicator, epRef, key, getLegacyHandshakeResponseTag(key), response);
   std::string error = versionMismatchError(*epRef, /*peerVersion=*/0);
   LOG(ERROR) << error << ". Task: " << key.toString();
-  // Task::setError() terminates the task synchronously, which must not happen
-  // inside UCX progress.
+  // Leave the UCX callback first; the loop then posts Task::setError() to the
+  // task's executor.
   communicator->postToLoop([taskId = key.taskId, error = std::move(error)] {
     UcxOutputQueueManager::getInstanceRef()->failTask(taskId, error);
   });

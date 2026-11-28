@@ -225,7 +225,24 @@ void UcxOutputQueueManager::failTask(
                << ", which has no initialized output on this worker: " << error;
     return;
   }
-  task->setError(std::string(error));
+  failTaskOnExecutor(std::move(task), std::string(error));
+}
+
+/*static*/
+void UcxOutputQueueManager::failTaskOnExecutor(
+    std::shared_ptr<exec::Task> task,
+    std::string error) {
+  auto* executor = task->queryCtx()->executor();
+  if (executor == nullptr) {
+    // No fallback runs setError() on this thread, and a throw must not leave a
+    // UCX callback.
+    LOG(DFATAL) << "Cannot fail UCX producer task " << task->taskId()
+                << ", whose query has no executor: " << error;
+    return;
+  }
+  executor->add([task = std::move(task), error = std::move(error)]() {
+    task->setError(error);
+  });
 }
 
 namespace {

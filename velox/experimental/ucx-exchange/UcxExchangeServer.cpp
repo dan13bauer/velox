@@ -411,8 +411,8 @@ void UcxExchangeServer::sendData() {
       const auto metadataSize = metadataMsg.getSerializedSize();
       if (metadataSize > kMaxMetaBufSize) {
         // The consumer's receive cannot hold the message. Fail the query, as
-        // for a failed send, with no lock held: Task::setError() must not run
-        // under 'dataMutex_'.
+        // for a failed send, with no lock held: no Task method may run under
+        // 'dataMutex_'.
         dataPtr_.reset();
         dataNumRows_ = 0;
         lock.unlock();
@@ -623,7 +623,7 @@ void UcxExchangeServer::failProducer(std::string_view reason) {
           outputQueue_->sendFailed(partitionKey_.destination, reason)) {
     LOG(ERROR) << *error;
     if (auto task = outputQueue_->task()) {
-      task->setError(*error);
+      UcxOutputQueueManager::failTaskOnExecutor(std::move(task), *error);
     }
   }
 }

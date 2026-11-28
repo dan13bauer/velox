@@ -135,8 +135,7 @@ class Communicator {
   /// Runs 'action' on the Communicator thread, at the top of a later
   /// iteration of run(), outside every UCX callback. Safe to call from any
   /// thread, including from a UCX callback. Use it for work that must not run
-  /// inside UCX progress, such as Task::setError(), which terminates the task
-  /// synchronously.
+  /// inside UCX progress.
   void postToLoop(std::function<void()> action);
 
   /// Returns a channel ID that no live source on this worker uses, for the
