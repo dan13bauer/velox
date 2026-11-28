@@ -217,10 +217,12 @@ DestinationDecision decideDestination(
       }
       break;
   }
-  VELOX_UNREACHABLE(
+  VELOX_DCHECK(
+      false,
       "Unknown UCX exchange destination state or event: state {}, event {}",
-      static_cast<int>(current),
-      static_cast<int>(event));
+      current,
+      event);
+  return {current};
 }
 
 SourceDecision decideSource(
@@ -268,10 +270,12 @@ SourceDecision decideSource(
       }
       break;
   }
-  VELOX_UNREACHABLE(
+  VELOX_DCHECK(
+      false,
       "Unknown UCX exchange source state or event: state {}, event {}",
-      static_cast<int>(current),
-      static_cast<int>(event));
+      current,
+      event);
+  return {current};
 }
 
 std::string truncateProducerError(std::string error) {

@@ -18,6 +18,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -250,7 +251,11 @@ TEST(UcxChannelStateTest, everyPairMatchesTheTable) {
       {S::kEnded, E::kSendFailed, Result::kNext, S::kReleased, true, true},
       {S::kReleased, E::kSendFailed, kNone, S::kReleased, false, false},
   };
-  ASSERT_EQ(table.size(), 24);
+  std::set<std::pair<S, E>> destinationPairs;
+  for (const auto& row : table) {
+    destinationPairs.emplace(row.state, row.event);
+  }
+  ASSERT_EQ(destinationPairs.size(), 24);
 
   const auto candidate = ChannelOutcome::producerError("candidate");
   for (const auto& row : table) {
@@ -317,7 +322,11 @@ TEST(UcxChannelStateTest, everySourcePairMatchesTheTable) {
       {S::kEnded, E::kClientClosed, S::kReleased, false, false},
       {S::kReleased, E::kClientClosed, S::kReleased, false, false},
   };
-  ASSERT_EQ(table.size(), 12);
+  std::set<std::pair<S, E>> sourcePairs;
+  for (const auto& row : table) {
+    sourcePairs.emplace(row.state, row.event);
+  }
+  ASSERT_EQ(sourcePairs.size(), 12);
 
   const auto reported = ChannelOutcome::transportError("reported");
   for (const auto& row : table) {
