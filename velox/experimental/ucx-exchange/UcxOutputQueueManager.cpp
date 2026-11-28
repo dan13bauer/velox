@@ -240,9 +240,15 @@ void UcxOutputQueueManager::failTaskOnExecutor(
                 << ", whose query has no executor: " << error;
     return;
   }
-  executor->add([task = std::move(task), error = std::move(error)]() {
-    task->setError(error);
-  });
+  // Read before the post moves the task: a throw must not leave a UCX
+  // callback, and the failure is then only logged.
+  const auto taskId = task->taskId();
+  try {
+    executor->add([task = std::move(task), error]() { task->setError(error); });
+  } catch (const std::exception& e) {
+    LOG(ERROR) << "Cannot post the failure of UCX producer task " << taskId
+               << " to its executor: " << e.what() << ". Failure: " << error;
+  }
 }
 
 namespace {

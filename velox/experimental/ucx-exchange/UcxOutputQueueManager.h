@@ -165,7 +165,8 @@ class UcxOutputQueueManager : public exec::OutputBufferManager {
   /// synchronously, does not run on the caller's thread, such as the
   /// Communicator thread. The posted function holds 'task'. A producer
   /// task runs in parallel mode, so its query has an executor; without one this
-  /// only logs 'error', as a failure here must not throw inside a UCX callback.
+  /// only logs 'error', and so does an executor that rejects the post: this
+  /// must not throw inside a UCX callback.
   static void failTaskOnExecutor(
       std::shared_ptr<exec::Task> task,
       std::string error);

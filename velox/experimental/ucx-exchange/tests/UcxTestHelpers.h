@@ -103,13 +103,18 @@ std::shared_ptr<facebook::velox::exec::Task> createPartitionedOutputTask(
 /// one partition. The task is not started: a test initializes its output with
 /// UcxOutputQueueManager::initializeTask(), drives the output queue directly,
 /// and removes the task from the manager at the end. 'pool' holds the plan's
-/// Values data and must outlive the task. The task's executor, which runs a
-/// failure of the task, is 'executor', which must outlive the task, or a pool
-/// that lives as long as the test binary if null.
+/// Values data and must outlive the task. The task's executor, which runs the
+/// task's failure, lives as long as the test binary.
 std::shared_ptr<exec::Task> makeProducerTask(
     const std::string& taskId,
+    memory::MemoryPool* pool);
+
+/// Same as above, but the task's executor is 'executor', which must outlive
+/// the task.
+std::shared_ptr<exec::Task> makeProducerTaskWithExecutor(
+    const std::string& taskId,
     memory::MemoryPool* pool,
-    folly::Executor* executor = nullptr);
+    folly::Executor* executor);
 
 /// @brief Helper function to create a CudfVector for testing.
 /// Uses makeTable when tableGenerator is null, or tableGenerator->makeTable()

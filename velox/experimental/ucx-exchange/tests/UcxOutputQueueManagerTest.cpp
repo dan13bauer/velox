@@ -139,6 +139,22 @@ class RecordingExecutor : public folly::Executor {
   std::vector<std::thread::id> runThreadIds_;
 };
 
+// Rejects every added function, as an executor with a full queue does.
+class RejectingExecutor : public folly::Executor {
+ public:
+  void add(folly::Func /*function*/) override {
+    ++numAdds_;
+    throw std::runtime_error("Injected executor rejection");
+  }
+
+  int numAdds() const {
+    return numAdds_;
+  }
+
+ private:
+  std::atomic<int> numAdds_{0};
+};
+
 // Returns a reader that stores its one step in 'step'.
 ReaderCallback storeStep(std::optional<ReaderStep>& step) {
   return [&step](ReaderStep received) {
@@ -2097,7 +2113,7 @@ TEST_F(UcxOutputQueueManagerTest, removalAfterSendFailureReportsProducerError) {
 TEST_F(UcxOutputQueueManagerTest, failTaskRunsOnTaskExecutor) {
   const std::string taskId = "failTaskOnExecutor";
   RecordingExecutor executor;
-  auto task = makeProducerTask(taskId, pool_.get(), &executor);
+  auto task = makeProducerTaskWithExecutor(taskId, pool_.get(), &executor);
   queueManager_->removeTask(taskId);
   queueManager_->initializeTask(
       task, core::PartitionedOutputNode::Kind::kPartitioned, 1, 1);
@@ -2118,6 +2134,22 @@ TEST_F(UcxOutputQueueManagerTest, failTaskRunsOnTaskExecutor) {
   const auto runThreadIds = executor.runThreadIds();
   ASSERT_EQ(runThreadIds.size(), 1);
   EXPECT_NE(runThreadIds[0], std::this_thread::get_id());
+  queueManager_->removeTask(taskId);
+}
+
+// An executor that rejects the post leaves the task running: failTask() runs
+// inside a UCX callback, which no exception may leave.
+TEST_F(UcxOutputQueueManagerTest, failTaskSurvivesRejectingExecutor) {
+  const std::string taskId = "failTaskRejected";
+  RejectingExecutor executor;
+  auto task = makeProducerTaskWithExecutor(taskId, pool_.get(), &executor);
+  queueManager_->removeTask(taskId);
+  queueManager_->initializeTask(
+      task, core::PartitionedOutputNode::Kind::kPartitioned, 1, 1);
+
+  EXPECT_NO_THROW(queueManager_->failTask(taskId, "Injected version mismatch"));
+  EXPECT_EQ(executor.numAdds(), 1);
+  EXPECT_EQ(task->state(), TaskState::kRunning);
   queueManager_->removeTask(taskId);
 }
 

@@ -161,6 +161,12 @@ std::shared_ptr<Task> createPartitionedOutputTask(
 
 std::shared_ptr<Task> makeProducerTask(
     const std::string& taskId,
+    memory::MemoryPool* pool) {
+  return makeProducerTaskWithExecutor(taskId, pool, testExecutor());
+}
+
+std::shared_ptr<Task> makeProducerTaskWithExecutor(
+    const std::string& taskId,
     memory::MemoryPool* pool,
     folly::Executor* executor) {
   const auto& rowType = UcxTestData::kTestRowType;
@@ -184,7 +190,7 @@ std::shared_ptr<Task> makeProducerTask(
 
   // The task is never started, but a failure posts setError() to the executor.
   auto queryCtx = core::QueryCtx::create(
-      executor != nullptr ? executor : testExecutor(),
+      executor,
       core::QueryConfig(std::unordered_map<std::string, std::string>{}));
   return Task::create(
       taskId,
