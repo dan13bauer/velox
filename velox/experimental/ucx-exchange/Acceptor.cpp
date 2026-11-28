@@ -110,25 +110,65 @@ void sendHandshakeResponse(
           .build();
 }
 
-// Refuses the handshake of 'key' from a consumer worker that runs
-// 'peerVersion': sends a response that names this worker's version with
-// 'responseTag', logs the mismatch and fails the producer task if it is Active
-// on this worker. Creates no server.
-void rejectHandshake(
-    const std::shared_ptr<Communicator>& communicator,
-    const std::shared_ptr<EndpointRef>& epRef,
-    const PartitionKey& key,
-    uint64_t responseTag,
+// Returns the error that names this worker's protocol version and
+// 'peerVersion', the version of the consumer worker at the other end of
+// 'epRef'.
+std::string versionMismatchError(
+    const EndpointRef& epRef,
     uint32_t peerVersion) {
-  auto response = std::make_shared<HandshakeResponse>();
-  response->status = HandshakeStatus::kVersionMismatch;
-  sendHandshakeResponse(communicator, epRef, key, responseTag, response);
-  std::string error = fmt::format(
+  return fmt::format(
       "UCX exchange peers must run the same protocol version: this worker "
       "runs {}, consumer worker {} runs {}",
       kProtocolVersion,
-      epRef->getPeerIp(),
+      epRef.getPeerIp(),
       peerVersion);
+}
+
+// Refuses a handshake of protocol version 'peerVersion' from the prefix alone:
+// sends a response that names this worker's version on the tag of
+// 'channelId' and logs the mismatch. Creates no server and fails no task,
+// since the rest of the handshake follows a layout this worker does not know.
+// The consumer fails its query with the version error.
+void rejectOtherVersion(
+    const std::shared_ptr<EndpointRef>& epRef,
+    uint32_t channelId,
+    uint32_t peerVersion) {
+  LOG(ERROR) << versionMismatchError(*epRef, peerVersion)
+             << ". Channel: " << channelId;
+  auto response = std::make_shared<HandshakeResponse>();
+  response->status = HandshakeStatus::kVersionMismatch;
+  [[maybe_unused]] auto sendRequest =
+      epRef->endpoint_
+          ->tagSendBuilder(
+              response.get(),
+              sizeof(*response),
+              ucxx::Tag{getHandshakeResponseTag(channelId)})
+          .callbackFunction(
+              [channelId](ucs_status_t status, std::shared_ptr<void> /*arg*/) {
+                // Runs inside UCX progress, so it throws nothing.
+                if (status != UCS_OK && status != UCS_ERR_CANCELED) {
+                  VLOG(0) << "Failed to send the HandshakeResponse that "
+                             "rejects another protocol version on channel "
+                          << channelId << ": " << ucs_status_string(status);
+                }
+              })
+          .callbackData(response)
+          .build();
+}
+
+// Refuses the handshake of 'key' from a consumer worker of protocol version 0:
+// sends a response that names this worker's version on the tag that version 0
+// expects, logs the mismatch and fails the producer task if it is Active on
+// this worker. Creates no server.
+void rejectLegacyHandshake(
+    const std::shared_ptr<Communicator>& communicator,
+    const std::shared_ptr<EndpointRef>& epRef,
+    const PartitionKey& key) {
+  auto response = std::make_shared<HandshakeResponse>();
+  response->status = HandshakeStatus::kVersionMismatch;
+  sendHandshakeResponse(
+      communicator, epRef, key, getLegacyHandshakeResponseTag(key), response);
+  std::string error = versionMismatchError(*epRef, /*peerVersion=*/0);
   LOG(ERROR) << error << ". Task: " << key.toString();
   // Task::setError() terminates the task synchronously, which must not happen
   // inside UCX progress.
@@ -189,18 +229,10 @@ void Acceptor::handleHandshake(
   // Copy no more than was received. The copy is aligned, unlike the buffer.
   HandshakeMsg handshake{};
   std::memcpy(&handshake, buffer->data(), std::min(size, sizeof(handshake)));
-  const uint64_t responseTag = getHandshakeResponseTag(handshake.channelId);
 
+  // Only the prefix is common to all versions.
   if (handshake.protocolVersion != kProtocolVersion) {
-    // Only the prefix is common to all versions. The task ID is read with
-    // this version's layout only to fail the producer task; one that another
-    // layout garbles names no task.
-    rejectHandshake(
-        communicator,
-        epRef,
-        makeKey(handshake.taskId, handshake.destination),
-        responseTag,
-        handshake.protocolVersion);
+    rejectOtherVersion(epRef, handshake.channelId, handshake.protocolVersion);
     return;
   }
   // A handshake too short to name its partition has no producer to serve it.
@@ -254,7 +286,11 @@ void Acceptor::handleHandshake(
   response->status = HandshakeStatus::kAccepted;
   response->isIntraNodeTransfer = exchangeServer->isIntraNodeTransfer();
   sendHandshakeResponse(
-      communicator, epRef, key, responseTag, std::move(response));
+      communicator,
+      epRef,
+      key,
+      getHandshakeResponseTag(handshake.channelId),
+      std::move(response));
 }
 
 /*static*/
@@ -283,15 +319,10 @@ void Acceptor::handleLegacyHandshake(
   // The copy is aligned, unlike the buffer.
   LegacyHandshakeMsg handshake{};
   std::memcpy(&handshake, buffer->data(), sizeof(handshake));
-  const auto key = makeKey(handshake.taskId, handshake.destination);
   // A version 0 source receives its response on the tag of the hash of its
   // partition key, and its 8-byte receive of the 16-byte response fails.
-  rejectHandshake(
-      communicator,
-      epRef,
-      key,
-      getLegacyHandshakeResponseTag(key),
-      /*peerVersion=*/0);
+  rejectLegacyHandshake(
+      communicator, epRef, makeKey(handshake.taskId, handshake.destination));
 }
 
 void Acceptor::registerEndpointRef(

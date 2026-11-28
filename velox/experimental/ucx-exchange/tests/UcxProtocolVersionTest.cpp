@@ -25,6 +25,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstring>
+#include <future>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -293,15 +294,20 @@ TEST_F(UcxProtocolVersionTest, olderConsumerIsRejected) {
   expectOneChunkExchange();
 }
 
+// Peers of versions 1 and later reject each other at once, in both directions,
+// from the handshake's prefix alone. The producer's worker cannot name the task
+// in a handshake of another layout, so it leaves the task running; the
+// consumer's error fails the query.
 TEST_F(UcxProtocolVersionTest, otherVersionIsRejected) {
-  const auto taskId = getUniqueTaskPrefix() + "otherVersion";
-  auto task = makeProducerTask(taskId, pool_.get());
-  queueManager()->initializeTask(
-      task, core::PartitionedOutputNode::Kind::kPartitioned, 1, 1);
-  SCOPE_EXIT {
-    queueManager()->removeTask(taskId);
-  };
+  // A consumer of version 2.
   {
+    const auto taskId = getUniqueTaskPrefix() + "otherVersionConsumer";
+    auto task = makeProducerTask(taskId, pool_.get());
+    queueManager()->initializeTask(
+        task, core::PartitionedOutputNode::Kind::kPartitioned, 1, 1);
+    SCOPE_EXIT {
+      queueManager()->removeTask(taskId);
+    };
     auto peer = FakeUcxPeer::connect("127.0.0.1", listenerPort());
     const auto handshake =
         makeHandshake(taskId, kChannelId, sizeof(HandshakeMsg), 2);
@@ -317,10 +323,46 @@ TEST_F(UcxProtocolVersionTest, otherVersionIsRejected) {
     const auto response = decodeHandshakeResponse(responseBytes);
     EXPECT_EQ(response.status, HandshakeStatus::kVersionMismatch);
     EXPECT_EQ(response.protocolVersion, 1u);
+
+    // Actions posted to the loop run in order, so a failure that the
+    // rejection posted has run once this one has.
+    auto loopPassed = std::make_shared<std::promise<void>>();
+    auto future = loopPassed->get_future();
+    Communicator::getInstance()->postToLoop(
+        [loopPassed] { loopPassed->set_value(); });
+    ASSERT_EQ(future.wait_for(3s), std::future_status::ready);
+    EXPECT_EQ(task->state(), exec::TaskState::kRunning);
   }
 
-  ASSERT_TRUE(exec::test::TaskMonitor::waitForFailure(*task, 3'000'000));
-  EXPECT_THAT(task->errorMessage(), testing::HasSubstr(" runs 2"));
+  // A producer of version 2.
+  {
+    const auto taskId = getUniqueTaskPrefix() + "otherVersionProducer";
+    const auto port = exec::test::Ports::findFreePort();
+    ASSERT_GT(port, kSplitUrlPortOffset);
+    auto peer = FakeUcxPeer::listen(port);
+    auto client = makeClient(port, taskId);
+
+    const auto handshake = peer->waitForHandshake(3s);
+    ASSERT_EQ(handshake.size(), sizeof(HandshakeMsg));
+    HandshakeResponse response{};
+    response.status = HandshakeStatus::kVersionMismatch;
+    response.protocolVersion = 2;
+    ASSERT_EQ(
+        peer->sendTag(
+            getHandshakeResponseTag(channelIdOf(handshake)),
+            &response,
+            sizeof(response),
+            3s),
+        UCS_OK);
+
+    EXPECT_EQ(
+        drainError(*client),
+        fmt::format(
+            "UCX exchange peers must run the same protocol version: this "
+            "worker runs 1, producer worker 127.0.0.1:{} runs 2",
+            port));
+    client->close();
+  }
 }
 
 TEST_F(UcxProtocolVersionTest, shortHandshakeIsDropped) {

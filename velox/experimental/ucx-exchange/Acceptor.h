@@ -69,7 +69,8 @@ class Acceptor {
 
  private:
   // Creates a server for a handshake of this protocol version, or refuses a
-  // handshake of another version. May throw; cStyleAMCallback() catches.
+  // handshake of another version from its prefix alone, without failing a
+  // task. May throw; cStyleAMCallback() catches.
   static void handleHandshake(
       const std::shared_ptr<ucxx::Request>& request,
       ucp_ep_h ep);
