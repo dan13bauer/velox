@@ -29,6 +29,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <variant>
 #include <vector>
 
@@ -110,6 +111,22 @@ std::string taskIdOf(const std::vector<uint8_t>& handshake) {
 
 class UcxProtocolVersionTest : public UcxExchangeTestBase {
  protected:
+  // Removes 'task' and waits until 'task' is its last reference, then releases
+  // it. The Communicator thread and the task's executor hold a task while they
+  // finish or fail it. The task must be destroyed here, before the fixture's
+  // memory pool, which its plan's vectors were allocated from.
+  void removeAndReleaseTask(std::shared_ptr<exec::Task>& task) {
+    queueManager()->removeTask(task->taskId());
+    const auto deadline = std::chrono::steady_clock::now() + 3s;
+    while (task.use_count() > 1 &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(1ms);
+    }
+    EXPECT_EQ(task.use_count(), 1)
+        << "Another thread still holds task " << task->taskId();
+    task.reset();
+  }
+
   // Returns the port the Communicator listens on.
   static uint16_t listenerPort() {
     return Communicator::getInstance()->getListenerPort();
@@ -175,7 +192,7 @@ class UcxProtocolVersionTest : public UcxExchangeTestBase {
     queueManager()->initializeTask(
         task, core::PartitionedOutputNode::Kind::kPartitioned, 1, 1);
     SCOPE_EXIT {
-      queueManager()->removeTask(taskId);
+      removeAndReleaseTask(task);
     };
     cuda::stream_ref stream{cudaStream_t{cudaStreamDefault}};
     auto table = makeTable(kNumRows, UcxTestData::kTestRowType, stream);
@@ -242,7 +259,7 @@ TEST_F(UcxProtocolVersionTest, olderConsumerIsRejected) {
   queueManager()->initializeTask(
       task, core::PartitionedOutputNode::Kind::kPartitioned, 1, 1);
   SCOPE_EXIT {
-    queueManager()->removeTask(taskId);
+    removeAndReleaseTask(task);
   };
   // A server would send this chunk.
   cuda::stream_ref stream{cudaStream_t{cudaStreamDefault}};
@@ -306,7 +323,7 @@ TEST_F(UcxProtocolVersionTest, otherVersionIsRejected) {
     queueManager()->initializeTask(
         task, core::PartitionedOutputNode::Kind::kPartitioned, 1, 1);
     SCOPE_EXIT {
-      queueManager()->removeTask(taskId);
+      removeAndReleaseTask(task);
     };
     auto peer = FakeUcxPeer::connect("127.0.0.1", listenerPort());
     const auto handshake =
