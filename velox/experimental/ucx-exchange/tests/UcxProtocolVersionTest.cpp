@@ -426,6 +426,57 @@ TEST_F(UcxProtocolVersionTest, malformedHandshakeIsRejected) {
   expectOneChunkExchange();
 }
 
+// Destinations are int32 on the producer, so a handshake for a destination
+// above INT32_MAX is malformed: it is rejected on the tag of its channel ID and
+// creates no server.
+TEST_F(UcxProtocolVersionTest, handshakeForDestinationAboveInt32IsRejected) {
+  const auto taskId = getUniqueTaskPrefix() + "destinationAboveInt32";
+  auto task = makeProducerTask(taskId, pool_.get());
+  queueManager()->initializeTask(
+      task, core::PartitionedOutputNode::Kind::kPartitioned, 1, 1);
+  SCOPE_EXIT {
+    removeAndReleaseTask(task);
+  };
+  auto peer = FakeUcxPeer::connect("127.0.0.1", listenerPort());
+  auto handshake =
+      makeHandshake(taskId, kChannelId, sizeof(HandshakeMsg), kProtocolVersion);
+  const uint32_t destination{0x8000'0000};
+  std::memcpy(
+      handshake.data() + offsetof(HandshakeMsg, destination),
+      &destination,
+      sizeof(destination));
+  peer->sendAm(handshake.data(), handshake.size(), Communicator::kAmCallbackId);
+
+  const auto [status, bytes] = peer->receiveTag(
+      getHandshakeResponseTag(kChannelId), sizeof(HandshakeResponse), 3s);
+  ASSERT_EQ(status, UCS_OK);
+  std::array<uint8_t, sizeof(HandshakeResponse)> responseBytes{};
+  std::memcpy(responseBytes.data(), bytes.data(), responseBytes.size());
+  EXPECT_EQ(
+      decodeHandshakeResponse(responseBytes).status,
+      HandshakeStatus::kMalformedHandshake);
+  EXPECT_EQ(queueManager()->numBoundReaders(taskId), 0);
+}
+
+// A source refuses a task URL whose destination does not fit the producer's
+// int32 destinations, rather than read another destination.
+TEST_F(UcxProtocolVersionTest, urlDestinationAboveInt32IsRejected) {
+  auto client = std::make_shared<UcxExchangeClient>("consumer", 0, 1);
+  SCOPE_EXIT {
+    client->close();
+  };
+  for (const std::string_view destination :
+       {"2147483648", "4294967296", "-1"}) {
+    SCOPED_TRACE(destination);
+    VELOX_ASSERT_USER_THROW(
+        client->addRemoteTaskId(
+            fmt::format(
+                "http://127.0.0.1:12345/v1/task/producer/results/{}",
+                destination)),
+        "Destination in a UCX task URL must be from 0 to 2147483647");
+  }
+}
+
 // A source whose producer rejects its handshake as malformed fails its consumer
 // at once, not after the handshake timeout.
 TEST_F(UcxProtocolVersionTest, malformedHandshakeRejectionFailsSource) {

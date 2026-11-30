@@ -307,8 +307,10 @@ class UcxOutputQueue : public std::enable_shared_from_this<UcxOutputQueue> {
   /// reader is bound.
   bool isDroppable();
 
-  /// True if the output queue is Pending, has no bound server, and was created
-  /// more than 'timeout' before 'now'. Measured with steady_clock. A failed
+  /// True if the output queue is Pending, has no bound server, and has been
+  /// idle for more than 'timeout' before 'now': since it was created, its last
+  /// bound server left, or a destination was Released, whichever came last.
+  /// Measured with steady_clock. A failed
   /// initialization is not stale while its Task lives, so that the output
   /// queue, once removed, lives as long as the Task. A recorded send failure
   /// is never stale, so that the task fails when it initializes.
@@ -484,6 +486,9 @@ class UcxOutputQueue : public std::enable_shared_from_this<UcxOutputQueue> {
     // Set if the output is finished, for Task::setAllOutputConsumed(), which
     // run() posts to the task's executor.
     std::shared_ptr<exec::Task> finishedTask;
+    // False if the caller holds the task's lock, as updateNumDrivers() does:
+    // then a finish that cannot be posted is not run on this thread either.
+    bool mayFinishOnThisThread{true};
     // Chunks that no reader will fetch.
     std::vector<std::shared_ptr<cudf::packed_columns>> freedChunks;
 
@@ -539,8 +544,10 @@ class UcxOutputQueue : public std::enable_shared_from_this<UcxOutputQueue> {
 
   const std::string taskId_;
 
-  // When the constructor ran, for the manager's sweep of Pending output queues.
-  const std::chrono::steady_clock::time_point createdAt_;
+  // When the output queue was created, or while Pending, last lost its last
+  // bound reader or had a destination Released: the age that the manager's
+  // sweep measures. Guarded by mutex_.
+  std::chrono::steady_clock::time_point idleSince_;
 
   // Written under mutex_. Read without it by the manager, which must not see
   // a Removed output queue.

@@ -233,6 +233,20 @@ TEST(UcxExchangeProtocolTest, endRoundTripsLongestProducerError) {
   EXPECT_EQ(std::get<ChannelOutcome>(message), outcome);
 }
 
+// A producer error without a message still fails its consumer with one.
+TEST(UcxExchangeProtocolTest, endWithEmptyProducerErrorDecodesAMessage) {
+  const auto serialized =
+      serializeEndMessage(ChannelOutcome::producerError(""));
+
+  const auto message =
+      decodeProducerMessage(serialized.first.get(), serialized.second);
+  ASSERT_TRUE(std::holds_alternative<ChannelOutcome>(message));
+  EXPECT_EQ(
+      std::get<ChannelOutcome>(message),
+      ChannelOutcome::producerError(
+          "Producer failed without an error message"));
+}
+
 TEST(UcxExchangeProtocolTest, endRejectsOversizedError) {
   const auto oversized = ChannelOutcome::producerError(std::string(4'097, 'x'));
   VELOX_ASSERT_THROW(

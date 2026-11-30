@@ -194,11 +194,20 @@ bool hasEnded(DestinationState state) {
 // takes 'task', the caller's only reference: a removal that drops the output
 // queue's reference meanwhile then cannot leave ~Task to this thread. Without
 // an executor, or if the executor rejects the post, finishes the task on this
-// thread: a finished task that is never told holds up its query until the
-// coordinator's timeout.
-void finishTaskOnExecutor(std::shared_ptr<exec::Task> task) {
+// thread if 'mayFinishOnThisThread': a finished task that is never told holds
+// up its query until the coordinator's timeout. A caller that holds the task's
+// lock passes false, since setAllOutputConsumed() takes that lock.
+void finishTaskOnExecutor(
+    std::shared_ptr<exec::Task> task,
+    bool mayFinishOnThisThread) {
   auto* executor = task->queryCtx()->executor();
   if (executor == nullptr) {
+    if (!mayFinishOnThisThread) {
+      LOG(ERROR) << "UCX producer task " << task->taskId()
+                 << " has no executor, and its lock is held; it is not told "
+                    "that its output is consumed";
+      return;
+    }
     LOG(WARNING) << "UCX producer task " << task->taskId()
                  << " has no executor; finishing it on this thread";
     task->setAllOutputConsumed();
@@ -213,6 +222,13 @@ void finishTaskOnExecutor(std::shared_ptr<exec::Task> task) {
     executor->add([task = std::move(task)]() { task->setAllOutputConsumed(); });
     return;
   } catch (const std::exception& e) {
+    if (!mayFinishOnThisThread) {
+      LOG(ERROR) << "Cannot post the finish of UCX producer task " << taskId
+                 << " to its executor, and its lock is held; it is not told "
+                    "that its output is consumed: "
+                 << e.what();
+      return;
+    }
     LOG(WARNING) << "Cannot post the finish of UCX producer task " << taskId
                  << " to its executor; finishing it on this thread: "
                  << e.what();
@@ -234,13 +250,13 @@ void UcxOutputQueue::Deferred::run() {
     promise.setValue();
   }
   if (finishedTask != nullptr) {
-    finishTaskOnExecutor(std::move(finishedTask));
+    finishTaskOnExecutor(std::move(finishedTask), mayFinishOnThisThread);
   }
 }
 
 UcxOutputQueue::UcxOutputQueue(std::string taskId)
     : taskId_(std::move(taskId)),
-      createdAt_(std::chrono::steady_clock::now()) {}
+      idleSince_(std::chrono::steady_clock::now()) {}
 
 bool UcxOutputQueue::initialize(
     std::shared_ptr<exec::Task> task,
@@ -319,6 +335,9 @@ bool UcxOutputQueue::removeBoundReader(int destination) {
     return false;
   }
   --numBoundReaders_;
+  if (numBoundReaders_ == 0 && state_ == OutputQueueState::kPending) {
+    idleSince_ = std::chrono::steady_clock::now();
+  }
   // One server reads each destination, so the callback is that server's.
   if (auto it = onReleased_.find(destination); it != onReleased_.end()) {
     onReleased = std::move(it->second);
@@ -353,12 +372,9 @@ bool UcxOutputQueue::isDroppable() {
 bool UcxOutputQueue::isStalePending(
     std::chrono::steady_clock::time_point now,
     std::chrono::milliseconds timeout) {
-  // createdAt_ never changes, so a young output queue is not locked.
-  if (now - createdAt_ <= timeout) {
-    return false;
-  }
   std::lock_guard<std::mutex> l(mutex_);
-  if (state_ != OutputQueueState::kPending || numBoundReaders_ != 0) {
+  if (state_ != OutputQueueState::kPending || numBoundReaders_ != 0 ||
+      now - idleSince_ <= timeout) {
     return false;
   }
   // A recorded server failure fails the task once it initializes, however
@@ -406,6 +422,9 @@ DestinationDecision UcxOutputQueue::applyLocked(
     destination.queue.reset();
   }
   if (released) {
+    if (state_ == OutputQueueState::kPending) {
+      idleSince_ = std::chrono::steady_clock::now();
+    }
     if (auto it = onReleased_.find(index); it != onReleased_.end()) {
       deferred.onReleased.push_back(std::move(it->second));
       onReleased_.erase(it);
@@ -926,9 +945,10 @@ void UcxOutputQueue::checkIfDone(bool oneDriverFinished) {
     // Every destination may have been released before the last driver
     // finished, for instance before the task initialized. A driver calls
     // noMoreData() without holding the task's lock; updateNumDrivers() runs
-    // under it, so its path must not report the output consumed.
-    if (oneDriverFinished && isFinishedLocked()) {
+    // under it, so its path only posts the report.
+    if (isFinishedLocked()) {
       deferred.finishedTask = task_;
+      deferred.mayFinishOnThisThread = oneDriverFinished;
     }
   }
   // Notify outside of mutex.

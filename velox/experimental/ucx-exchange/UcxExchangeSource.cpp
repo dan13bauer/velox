@@ -15,10 +15,12 @@
  */
 
 #include <functional>
+#include <limits>
 #include <optional>
 #include <thread>
 
 #include <cudf/contiguous_split.hpp>
+#include <folly/Conv.h>
 #include <folly/String.h>
 #include <folly/Uri.h>
 #include <folly/executors/InlineExecutor.h>
@@ -190,14 +192,34 @@ void UcxExchangeSource::process() {
       // intra-node: the server's publish future won't resolve until we poll.
       int32_t queueSize = queue_->size();
       if (queueSize > kBackpressureHighWaterMark) {
+        common::testutil::TestValue::adjust(
+            "facebook::velox::ucx_exchange::UcxExchangeSource::pauseForBackpressure",
+            this);
         if (!backpressureActive_.exchange(true, std::memory_order_acq_rel)) {
           VLOG(1) << "[BACKPRESSURE] [ExSrc " << toString()
                   << "] pausing, queueSize=" << queueSize
                   << " > highWater=" << kBackpressureHighWaterMark;
         }
-        // Go dormant — do NOT re-enqueue into work queue.
-        // UcxExchangeClient::next() will call resumeFromBackpressure().
-        break;
+        // A consumer that drained the queue below the low water mark before
+        // the flag was set saw no paused source and resumed none. Checked
+        // under the queue's lock, which next() holds when it reads the size:
+        // either this sees the drained queue, or next() sees the flag.
+        bool drained{false};
+        {
+          std::lock_guard<std::mutex> l(queue_->mutex());
+          drained = queue_->size() <= kBackpressureLowWaterMark;
+        }
+        bool paused{true};
+        if (!drained ||
+            !backpressureActive_.compare_exchange_strong(
+                paused, false, std::memory_order_acq_rel)) {
+          // Go dormant — do NOT re-enqueue into work queue.
+          // UcxExchangeClient::next() will call resumeFromBackpressure(),
+          // or already did and requeued this source.
+          break;
+        }
+        VLOG(1) << "[BACKPRESSURE] [ExSrc " << toString()
+                << "] resumed itself, queueSize=" << queue_->size();
       }
 
       if (isIntraNodeTransfer_) {
@@ -465,14 +487,17 @@ PartitionKey UcxExchangeSource::extractTaskAndDestinationId(
   VELOX_CHECK_EQ(components[1], "task");
   VELOX_CHECK_EQ(components[3], "results");
 
-  uint32_t destinationId;
-  try {
-    destinationId = static_cast<uint32_t>(std::stoul(components[4].str()));
-  } catch (const std::exception& e) {
-    VELOX_UNSUPPORTED("Illegal destination in task URL: {}", path);
+  // Destinations are int32 on the producer.
+  const auto destination = folly::tryTo<int32_t>(components[4]);
+  if (!destination.hasValue() || destination.value() < 0) {
+    VELOX_USER_FAIL(
+        "Destination in a UCX task URL must be from 0 to {}: {}",
+        std::numeric_limits<int32_t>::max(),
+        path);
   }
 
-  return PartitionKey{components[2].str(), destinationId};
+  return PartitionKey{
+      components[2].str(), static_cast<uint32_t>(destination.value())};
 }
 
 std::shared_ptr<UcxExchangeSource> UcxExchangeSource::getSelfPtr() {

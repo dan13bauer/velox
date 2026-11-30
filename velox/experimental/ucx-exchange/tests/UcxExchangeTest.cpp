@@ -1509,6 +1509,78 @@ DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, failedChunkAllocationFailsConsumer) {
   EXPECT_TRUE(injected.load());
 }
 
+// A consumer that drains its queue while its source decides to pause for
+// backpressure finds the source not yet paused, so it does not resume it. The
+// source then sees the drained queue after it pauses and resumes itself,
+// rather than stay paused with nothing left for the consumer to read.
+DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, drainBeforeBackpressurePauseResumes) {
+  using common::testutil::TestValue;
+  const bool testValuesEnabled = TestValue::enabled();
+  TestValue::enable();
+  SCOPE_EXIT {
+    if (!testValuesEnabled) {
+      TestValue::disable();
+    }
+  };
+  // More chunks than the source queues before it pauses, so that some are
+  // left after the drain.
+  const int32_t numChunks = UcxExchangeSource::kBackpressureHighWaterMark + 3;
+  constexpr vector_size_t kNumRowsPerChunk{10};
+
+  const auto taskId = getUniqueTaskPrefix() + "drainBeforePause";
+  auto task = makeProducerTask(taskId, pool_.get());
+  queueManager()->initializeTask(
+      task,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      /*numDestinations=*/1,
+      /*numDrivers=*/1);
+  SCOPE_EXIT {
+    task->requestAbort().wait();
+    queueManager()->removeTask(taskId);
+  };
+  for (int32_t chunk = 0; chunk < numChunks; ++chunk) {
+    queueManager()->enqueue(
+        taskId, 0, makePackedColumns(kNumRowsPerChunk), kNumRowsPerChunk);
+  }
+  queueManager()->noMoreData(taskId);
+
+  auto client = std::make_shared<UcxExchangeClient>(
+      taskId + "Consumer", /*destination=*/0, /*numberOfConsumers=*/1);
+  SCOPE_EXIT {
+    client->close();
+  };
+  std::atomic<bool> drained{false};
+  std::atomic<int64_t> numDrainedRows{0};
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::ucx_exchange::UcxExchangeSource::pauseForBackpressure",
+      std::function<void(UcxExchangeSource*)>([&](UcxExchangeSource*) {
+        if (drained.exchange(true)) {
+          return;
+        }
+        // As the consumer's drivers would, between the source's read of the
+        // queue size and its pause.
+        for (;;) {
+          bool atEnd{false};
+          ContinueFuture future = ContinueFuture::makeEmpty();
+          auto data = client->next(0, &atEnd, &future);
+          if (data == nullptr) {
+            break;
+          }
+          numDrainedRows += data->numRows;
+        }
+      }));
+  client->addRemoteTaskId(remoteTaskUrl(taskId));
+  client->noMoreRemoteTasks();
+  // Nothing reads until the source pauses, so that its queue fills up.
+  ASSERT_TRUE(waitUntil(
+      [&]() { return drained.load(); }, std::chrono::milliseconds(10'000)));
+
+  const auto numRows = readAllRows(*client);
+  ASSERT_TRUE(numRows.has_value())
+      << "The consumer stalled after the drain, with the source paused";
+  EXPECT_EQ(*numRows + numDrainedRows.load(), numChunks * kNumRowsPerChunk);
+}
+
 // A handshake whose send fails ends its source with an error that names the
 // producer, though the endpoint stays alive, and the consumer fails with it.
 DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, failedHandshakeSendFailsConsumer) {

@@ -999,7 +999,7 @@ TEST_F(UcxOutputQueueManagerTest, boundReaderKeepsRemovedOutputQueue) {
 }
 
 namespace {
-// A manager that sweeps a Pending output queue 50 ms after its creation.
+// A manager that sweeps a Pending output queue 50 ms after it became idle.
 std::shared_ptr<UcxOutputQueueManager> makeShortTimeoutManager() {
   return std::make_shared<UcxOutputQueueManager>(std::chrono::milliseconds{50});
 }
@@ -1016,7 +1016,7 @@ void leaveReleasedPendingOutputQueue(
 } // namespace
 
 // The sweep of initializeTask() drops a Pending output queue that no server
-// waits on and that was created more than the timeout ago.
+// waits on and that has been idle for more than the timeout.
 TEST_F(UcxOutputQueueManagerTest, sweepDropsStalePendingQueue) {
   const std::string taskId = "stalePendingQueue";
   queueManager_ = makeShortTimeoutManager();
@@ -1074,6 +1074,37 @@ TEST_F(UcxOutputQueueManagerTest, sweepKeepsYoungPendingQueue) {
       /*numDrivers=*/1,
       /*cleanup=*/false);
   EXPECT_TRUE(queueManager_->stats(taskId).has_value());
+}
+
+// The age of a Pending output queue counts from when its last server left or a
+// destination was Released, not from its creation: a server that waited longer
+// than the timeout and then saw its consumer close leaves a Released
+// destination that a late producer still finds.
+TEST_F(UcxOutputQueueManagerTest, sweepAgesPendingQueueFromLastRelease) {
+  const std::string taskId = "pendingQueueReleasedLate";
+  // The sleep must exceed the timeout, and the sweep below must run within it
+  // of the release, so that a stalled run cannot age the queue.
+  constexpr std::chrono::milliseconds kTimeout{1'000};
+  queueManager_ = std::make_shared<UcxOutputQueueManager>(kTimeout);
+  auto reader = queueManager_->bindReader(taskId, 0, /*onReleased=*/nullptr);
+  std::this_thread::sleep_for(kTimeout + std::chrono::milliseconds{200});
+  queueManager_->consumerGone(taskId, 0);
+  queueManager_->releaseReader(reader, 0);
+
+  auto other = initializeTask(
+      "sweepTriggerOfReleasedLate",
+      /*numDestinations=*/1,
+      /*numDrivers=*/1,
+      /*cleanup=*/false);
+  ASSERT_TRUE(queueManager_->stats(taskId).has_value());
+
+  auto task = initializeTask(
+      taskId, /*numDestinations=*/1, /*numDrivers=*/1, /*cleanup=*/false);
+  EXPECT_EQ(reader->destinationState(0), DestinationState::kReleased);
+  noMoreData(taskId);
+  EXPECT_TRUE(queueManager_->isFinished(taskId));
+  EXPECT_TRUE(waitForFinished(*task));
+  queueManager_->removeTask(taskId);
 }
 
 // A Pending output queue whose initialization failed is kept past the timeout
@@ -2066,6 +2097,26 @@ TEST_F(
   auto task = initializeTask(
       taskId, /*numDestinations=*/1, /*numDrivers=*/1, /*cleanup=*/false);
   noMoreData(taskId);
+  EXPECT_TRUE(queueManager_->isFinished(taskId));
+  EXPECT_TRUE(waitForFinished(*task));
+  queueManager_->removeTask(taskId);
+}
+
+// With every destination Released before the task initialized, a grouped
+// execution that lowers the driver count to the drivers already finished ends
+// the output in updateNumDrivers(), and that finishes the producer too.
+TEST_F(
+    UcxOutputQueueManagerTest,
+    loweredDriverCountFinishesProducerWithReleasedDestinations) {
+  const std::string taskId = "releasedBeforeInitLoweredDrivers";
+  queueManager_ = std::make_shared<UcxOutputQueueManager>();
+  queueManager_->consumerGone(taskId, 0);
+  queueManager_->consumerGone(taskId, 1);
+
+  auto task = initializeTask(
+      taskId, /*numDestinations=*/2, /*numDrivers=*/2, /*cleanup=*/false);
+  noMoreData(taskId);
+  EXPECT_TRUE(queueManager_->updateNumDrivers(taskId, 1));
   EXPECT_TRUE(queueManager_->isFinished(taskId));
   EXPECT_TRUE(waitForFinished(*task));
   queueManager_->removeTask(taskId);

@@ -32,16 +32,17 @@ class UcxOutputQueueManager : public exec::OutputBufferManager {
   /// exchange servers.
   static const std::shared_ptr<UcxOutputQueueManager>& getInstanceRef();
 
-  /// How long a Pending output queue that no server waits on lives before the
-  /// sweep of initializeTask() drops it.
+  /// How long a Pending output queue that no server waits on lives, after it
+  /// was created, its last server left or a destination was Released, before
+  /// the sweep of initializeTask() drops it.
   static constexpr std::chrono::milliseconds kPendingTimeout{60'000};
 
   // Public to match DefaultOutputBufferManager and support direct unit tests.
   // Production UcxPartitionedOutput operators require getInstanceRef().
   UcxOutputQueueManager() : UcxOutputQueueManager(kPendingTimeout) {}
 
-  /// Creates a manager whose sweep drops Pending output queues older than
-  /// 'pendingTimeout'. Tests shorten it.
+  /// Creates a manager whose sweep drops Pending output queues idle for longer
+  /// than 'pendingTimeout'. Tests shorten it.
   explicit UcxOutputQueueManager(std::chrono::milliseconds pendingTimeout)
       : pendingTimeout_(pendingTimeout) {}
 
@@ -57,8 +58,9 @@ class UcxOutputQueueManager : public exec::OutputBufferManager {
   /// First sweeps the output queues of other tasks: drops each Removed one
   /// whose Task is gone and that has no bound server, together with the task's
   /// cancellation in IntraNodeTransferRegistry, and each Pending one that has
-  /// no bound server and is older than the pending timeout, unless its
-  /// initialization failed and its Task lives.
+  /// no bound server and has been idle for longer than the pending timeout
+  /// (see kPendingTimeout), unless its initialization failed and its Task
+  /// lives.
   /// @param task The task.
   /// @param kind The output mode (partitioned, broadcast, etc.)
   /// @param numDestinations The number of destinations (partitions) of this
@@ -143,8 +145,8 @@ class UcxOutputQueueManager : public exec::OutputBufferManager {
 
   /// Unbinds a reader. Erases a Pending output queue that has no bound reader
   /// left and no Released destination. A Pending output queue that must stay
-  /// is dropped by a later sweep, once it has no bound reader and is older than
-  /// the pending timeout. Does not throw.
+  /// is dropped by a later sweep, once it has no bound reader and has been idle
+  /// for longer than the pending timeout. Does not throw.
   void releaseReader(
       const std::shared_ptr<UcxOutputQueue>& outputQueue,
       int destination);
@@ -212,8 +214,8 @@ class UcxOutputQueueManager : public exec::OutputBufferManager {
 
   // Erases from 'outputQueues' the Removed output queues whose Task is gone and
   // that have no bound server, and the Pending ones with no bound server that
-  // are older than 'pendingTimeout_', except the output queue of
-  // 'initializingTaskId'. Moves them to 'dropped' for the caller to destroy
+  // have been idle for longer than 'pendingTimeout_', except the output queue
+  // of 'initializingTaskId'. Moves them to 'dropped' for the caller to destroy
   // after the manager's lock is released. Requires the manager's lock; checks
   // the state lock-free first, so that live output queues are never locked.
   void sweepLocked(
