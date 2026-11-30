@@ -28,8 +28,6 @@
 #include "velox/experimental/ucx-exchange/EndpointRef.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeModules.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeProtocol.h"
-#include "velox/experimental/ucx-exchange/UcxExchangeServer.h"
-#include "velox/experimental/ucx-exchange/UcxExchangeSource.h"
 #include "velox/experimental/ucx-exchange/UcxOutputQueueManager.h"
 
 #include <glog/logging.h>
@@ -225,51 +223,6 @@ void Communicator::run() {
       runPostedActions();
       handleCloseReceives();
 
-      // Periodic heartbeat for diagnostic logging.
-      auto now = std::chrono::steady_clock::now();
-      if (now - lastHeartbeat_ >= std::chrono::seconds(5)) {
-        std::lock_guard<std::mutex> lock(elemMutex_);
-
-        // GPU memory usage via CUDA runtime.
-        size_t gpuFree = 0, gpuTotal = 0;
-        auto memStatus = cudaMemGetInfo(&gpuFree, &gpuTotal);
-        if (memStatus != cudaSuccess) {
-          LOG(WARNING) << "cudaMemGetInfo failed: "
-                       << cudaGetErrorString(memStatus);
-        }
-        size_t gpuUsedMB = (gpuTotal - gpuFree) / (1024 * 1024);
-        size_t gpuFreeMB = gpuFree / (1024 * 1024);
-        size_t gpuTotalMB = gpuTotal / (1024 * 1024);
-
-        // Count ExSrv vs ExSrc elements.
-        int numServers = 0, numSources = 0;
-        for (const auto& elem : elements_) {
-          if (dynamic_cast<UcxExchangeServer*>(elem.get())) {
-            ++numServers;
-          } else if (dynamic_cast<UcxExchangeSource*>(elem.get())) {
-            ++numSources;
-          }
-        }
-
-        size_t numEndpoints;
-        {
-          std::lock_guard<std::recursive_mutex> lock(endpointsMutex_);
-          numEndpoints = endpoints_.size();
-        }
-        VLOG(2) << "[COMM-HEARTBEAT] workQueue=" << workQueue_.size()
-                << " elements=" << elements_.size()
-                << " (servers=" << numServers << " sources=" << numSources
-                << ")"
-                << " endpoints=" << numEndpoints
-                << " deferredCleanup=" << deferredEndpointCleanup_.size()
-                << " deferredRequests=" << deferredRequests_.size()
-                << " workItemsProcessed=" << workItemsProcessed_
-                << " GPU=" << gpuUsedMB << "/" << gpuTotalMB << "MB"
-                << " (free=" << gpuFreeMB << "MB)";
-        workItemsProcessed_ = 0;
-        lastHeartbeat_ = now;
-      }
-
       // Process deferred endpoint cleanups from callbacks.
       // UCX callbacks cannot call closeBlocking() (which progresses the
       // worker) or iterate communicators_, so they defer cleanup to
@@ -295,7 +248,6 @@ void Communicator::run() {
           break;
         }
         processElement(*comms);
-        ++workItemsProcessed_;
         // Progress after each work item to allow UCXX to advance
         // its internal state (complete sends/receives, fire callbacks).
         // Use non-blocking progress here to avoid blocking between

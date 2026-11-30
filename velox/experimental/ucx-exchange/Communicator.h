@@ -317,11 +317,6 @@ class Communicator {
 
   // The channel IDs of the live sources on this worker.
   folly::F14FastSet<uint32_t> channelIdsInUse_;
-
-  // Heartbeat state for diagnostic logging.
-  std::chrono::steady_clock::time_point lastHeartbeat_{
-      std::chrono::steady_clock::now()};
-  uint64_t workItemsProcessed_{0};
 };
 
 } // namespace facebook::velox::ucx_exchange
