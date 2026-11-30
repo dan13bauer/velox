@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 
-#include <cudf/contiguous_split.hpp>
 #include <fmt/format.h>
 #include <folly/ScopeGuard.h>
 #include <gmock/gmock.h>
@@ -191,12 +190,7 @@ class UcxProtocolVersionTest : public UcxExchangeTestBase {
     SCOPE_EXIT {
       removeAndReleaseTask(task);
     };
-    cuda::stream_ref stream{cudaStream_t{cudaStreamDefault}};
-    auto table = makeTable(kNumRows, UcxTestData::kTestRowType, stream);
-    auto data = std::make_unique<cudf::packed_columns>(
-        cudf::pack(table->view(), stream));
-    stream.sync();
-    queueManager()->enqueue(taskId, 0, std::move(data), kNumRows);
+    queueManager()->enqueue(taskId, 0, makePackedColumns(kNumRows), kNumRows);
     queueManager()->noMoreData(taskId);
 
     auto client = makeClient(listenerPort(), taskId);
@@ -260,12 +254,7 @@ TEST_F(UcxProtocolVersionTest, olderConsumerIsRejected) {
     removeAndReleaseTask(task);
   };
   // A server would send this chunk.
-  cuda::stream_ref stream{cudaStream_t{cudaStreamDefault}};
-  auto table = makeTable(100, UcxTestData::kTestRowType, stream);
-  auto data =
-      std::make_unique<cudf::packed_columns>(cudf::pack(table->view(), stream));
-  stream.sync();
-  queueManager()->enqueue(taskId, 0, std::move(data), 100);
+  queueManager()->enqueue(taskId, 0, makePackedColumns(100), 100);
   {
     auto peer = FakeUcxPeer::connect("127.0.0.1", listenerPort());
     const auto handshake = makeLegacyHandshake(taskId);
