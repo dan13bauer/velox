@@ -274,12 +274,14 @@ class Communicator {
   void runPostedActions();
 
   // Posts 'closeReceive_', which matches the close message of every channel
-  // on this worker. Called by run() only.
+  // on this worker. A post that fails leaves 'closeReceive_' null, and
+  // handleCloseReceives() posts it again after a pause. Called by run() only.
   void postCloseReceive();
 
   // Hands each close message that 'closeReceive_' received to the output queue
   // of its task, and posts the receive again unless the Communicator is
-  // stopping. Called by run() only, outside every UCX callback.
+  // stopping, also when an earlier post failed. Called by run() only, outside
+  // every UCX callback.
   void handleCloseReceives();
 
   // Cancels 'closeReceive_' and progresses the worker until the receive
@@ -302,6 +304,10 @@ class Communicator {
   // The one receive of every close message on this worker. Used only on the
   // Communicator thread.
   std::shared_ptr<ucxx::Request> closeReceive_;
+
+  // When handleCloseReceives() may post 'closeReceive_' again after a post
+  // failed. Used only on the Communicator thread.
+  std::chrono::steady_clock::time_point closeReceiveRetryTime_;
 
   // Protects nextChannelId_ and channelIdsInUse_.
   std::mutex channelIdMutex_;

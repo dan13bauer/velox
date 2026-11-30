@@ -116,6 +116,10 @@ Communicator::~Communicator() {
 }
 
 namespace {
+// How long the loop waits before it posts the receive of close messages again
+// after a post failed.
+constexpr std::chrono::milliseconds kCloseReceiveRetryInterval{1'000};
+
 // Runs 'element's process(). An exception fails only that element, through
 // Communicator::failElement(): a server fails its producer task and a source
 // fails its consumer. The failure is local and must not be reported as a
@@ -339,6 +343,8 @@ void Communicator::postCloseReceive() {
   // buffer leaves the rest of it zero.
   closeBuffer_ = std::make_shared<std::vector<uint8_t>>(kMaxControlMessageSize);
   try {
+    common::testutil::TestValue::adjust(
+        "facebook::velox::ucx_exchange::Communicator::postCloseReceive", this);
     // The receive only records its status. handleCloseReceives() acts on it
     // in the loop, outside every UCX callback. The request owns the buffer,
     // and the worker holds the request until it completes, also after a
@@ -352,15 +358,22 @@ void Communicator::postCloseReceive() {
                         .callbackData(closeBuffer_)
                         .build();
   } catch (const std::exception& e) {
-    // Producers on this worker then learn that a consumer left only when its
-    // endpoint closes.
-    LOG(ERROR) << "Cannot post the receive of UCX exchange close messages: "
-               << e.what();
+    // Until a later post succeeds, producers on this worker learn that a
+    // consumer left only when its endpoint closes.
+    LOG(ERROR) << "Cannot post the receive of UCX exchange close messages, "
+                  "retrying in "
+               << kCloseReceiveRetryInterval.count() << " ms: " << e.what();
     closeReceive_ = nullptr;
+    closeReceiveRetryTime_ =
+        std::chrono::steady_clock::now() + kCloseReceiveRetryInterval;
   }
 }
 
 void Communicator::handleCloseReceives() {
+  if (closeReceive_ == nullptr && running_ &&
+      std::chrono::steady_clock::now() >= closeReceiveRetryTime_) {
+    postCloseReceive();
+  }
   // A posted receive can complete at once, with a message that arrived
   // before it, so keep going until one is pending.
   while (closeReceive_ != nullptr && closeReceive_->isCompleted()) {

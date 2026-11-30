@@ -3650,6 +3650,65 @@ DEBUG_ONLY_TEST_F(
   }
 }
 
+// A receive of close messages that cannot be posted is posted again later.
+// Otherwise the producers on this worker learn that a consumer left only when
+// its endpoint closes, and a consumer that closes early keeps its producer
+// running until the query ends.
+DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, failedCloseReceiveIsPostedAgain) {
+  using common::testutil::TestValue;
+  const bool testValuesEnabled = TestValue::enabled();
+  TestValue::enable();
+  SCOPE_EXIT {
+    if (!testValuesEnabled) {
+      TestValue::disable();
+    }
+  };
+  std::atomic<bool> injected{false};
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::ucx_exchange::Communicator::postCloseReceive",
+      std::function<void(Communicator*)>([&](Communicator* /*communicator*/) {
+        if (!injected.exchange(true)) {
+          VELOX_FAIL("Injected failure to post the close receive");
+        }
+      }));
+
+  // Returns true if closing a consumer of a new producer task releases the
+  // producer's destination.
+  const auto taskPrefix = getUniqueTaskPrefix();
+  const auto closeReleasesProducer = [&](std::string_view name) {
+    const auto taskId = taskPrefix + std::string(name);
+    auto task = makeProducerTask(taskId, pool_.get());
+    queueManager()->initializeTask(
+        task,
+        core::PartitionedOutputNode::Kind::kPartitioned,
+        /*numDestinations=*/1,
+        /*numDrivers=*/1);
+    SCOPE_EXIT {
+      queueManager()->removeTask(taskId);
+    };
+    queueManager()->enqueue(taskId, 0, makePackedColumns(100), /*numRows=*/100);
+    auto client = std::make_shared<UcxExchangeClient>(
+        taskId + "Consumer", /*destination=*/0, /*numberOfConsumers=*/1);
+    client->addRemoteTaskId(remoteTaskUrl(taskId));
+    client->noMoreRemoteTasks();
+    auto table = nextTable(*client);
+    EXPECT_NE(table, nullptr);
+    table.reset();
+    client->close();
+    return waitUntil(
+        [&]() {
+          return destinationState(taskId) == DestinationState::kReleased;
+        },
+        std::chrono::milliseconds(5'000));
+  };
+
+  // The first close message completes the posted receive, and posting the
+  // next one fails. The second close message needs a receive posted again.
+  EXPECT_TRUE(closeReleasesProducer("firstClosedConsumer"));
+  EXPECT_TRUE(injected.load());
+  EXPECT_TRUE(closeReleasesProducer("secondClosedConsumer"));
+}
+
 // A chunk whose cuDF metadata does not fit in a metadata message, as for a
 // very wide table, fails its producer task as a failed send does. The
 // Communicator, which serves every exchange on this worker, keeps running.
