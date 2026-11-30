@@ -1805,6 +1805,120 @@ TEST_F(UcxExchangeFocusedTest, endpointClosedMidStreamFailsConsumer) {
   exchange.close();
 }
 
+// A source that throws while the Communicator tells it that its endpoint closed
+// must still fail its consumer. An element that is neither ended nor failed
+// would hang its query: none of the query's tasks reports a failure to the
+// coordinator.
+DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, failedEndpointCleanupFailsConsumer) {
+  using common::testutil::TestValue;
+  const bool testValuesEnabled = TestValue::enabled();
+  TestValue::enable();
+  SCOPE_EXIT {
+    if (!testValuesEnabled) {
+      TestValue::disable();
+    }
+  };
+  const auto taskId = getUniqueTaskPrefix() + "failedEndpointCleanup";
+  auto task = makeProducerTask(taskId, pool_.get());
+  queueManager()->initializeTask(
+      task,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      /*numDestinations=*/1,
+      /*numDrivers=*/1);
+  SCOPE_EXIT {
+    queueManager()->removeTask(taskId);
+  };
+  // One chunk, and no noMoreData(): the producer is still running.
+  queueManager()->enqueue(taskId, 0, makePackedColumns(100), /*numRows=*/100);
+
+  auto client = std::make_shared<UcxExchangeClient>(
+      "failedEndpointCleanupConsumer",
+      /*destination=*/0,
+      /*numberOfConsumers=*/1);
+  SCOPE_EXIT {
+    client->close();
+  };
+  client->addRemoteTaskId(remoteTaskUrl(taskId));
+  client->noMoreRemoteTasks();
+  auto table = nextTable(*client);
+  ASSERT_NE(table, nullptr);
+  EXPECT_EQ(table->numRows, 100);
+  table.reset();
+
+  std::atomic<bool> injected{false};
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::ucx_exchange::EndpointRef::closeAndDrainCommunicators",
+      std::function<void(CommElement*)>([&](CommElement* /*element*/) {
+        injected = true;
+        VELOX_FAIL("Injected endpoint cleanup failure");
+      }));
+  // Close the consumer's connection to the producer the way a dead peer does.
+  std::shared_ptr<EndpointRef> endpoint;
+  ASSERT_TRUE(runOnCommunicator([&endpoint] {
+    auto communicator = Communicator::getInstance();
+    endpoint = communicator->assocEndpointRef(
+        nullptr, HostPort{"127.0.0.1", communicator->getListenerPort()});
+    if (endpoint != nullptr) {
+      communicator->deferEndpointCleanup(endpoint);
+    }
+  }));
+  ASSERT_NE(endpoint, nullptr);
+
+  VELOX_ASSERT_THROW(
+      nextTable(*client),
+      "Exchange source failed to receive from producer, host 127.0.0.1:");
+  EXPECT_TRUE(injected.load());
+}
+
+// A server that waits for its next chunk has no UCX request in flight, so only
+// the close of its endpoint ends it. If that throws, the server must still fail
+// its producer task. Otherwise the task neither fails nor finishes, and its
+// query hangs.
+DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, failedEndpointCleanupFailsProducer) {
+  using common::testutil::TestValue;
+  const bool testValuesEnabled = TestValue::enabled();
+  TestValue::enable();
+  SCOPE_EXIT {
+    if (!testValuesEnabled) {
+      TestValue::disable();
+    }
+  };
+  auto session = std::make_shared<TerminalMetadataSession>();
+  session->taskId = getUniqueTaskPrefix() + "failedServerEndpointCleanup";
+  session->task = makeProducerTask(session->taskId, pool_.get());
+  queueManager()->initializeTask(
+      session->task,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      /*numDestinations=*/1,
+      /*numDrivers=*/1);
+  // No chunk and no noMoreData(): the server waits for data from its queue.
+  startServer(session, /*intraNode=*/false);
+  SCOPE_EXIT {
+    cleanUpTerminalMetadataSession(session);
+  };
+  ASSERT_NE(session->endpoint, nullptr);
+
+  std::atomic<bool> injected{false};
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::ucx_exchange::EndpointRef::closeAndDrainCommunicators",
+      std::function<void(CommElement*)>([&](CommElement* element) {
+        if (element == session->server.lock().get()) {
+          injected = true;
+          VELOX_FAIL("Injected endpoint cleanup failure");
+        }
+      }));
+  Communicator::getInstance()->deferEndpointCleanup(session->endpoint);
+
+  EXPECT_TRUE(
+      exec::test::TaskMonitor::waitForStateChange(
+          *session->task, TaskState::kFailed, 3'000'000))
+      << "Producer task state: " << session->task->state();
+  EXPECT_TRUE(injected.load());
+  EXPECT_THAT(
+      session->task->errorMessage(),
+      testing::HasSubstr("Injected endpoint cleanup failure"));
+}
+
 // A producer the consumer cannot connect to must fail the consumer, rather than
 // end its stream as if the producer had sent nothing. The host name below is
 // rejected by getaddrinfo locally, without a DNS round trip, so endpoint

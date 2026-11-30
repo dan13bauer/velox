@@ -22,6 +22,7 @@
 #include <iostream>
 #include <string>
 #include "velox/common/base/Exceptions.h"
+#include "velox/common/testutil/TestValue.h"
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/ucx-exchange/CommElement.h"
 #include "velox/experimental/ucx-exchange/EndpointRef.h"
@@ -115,11 +116,11 @@ Communicator::~Communicator() {
 }
 
 namespace {
-// Runs 'element's process(). An exception ends only that element, through
-// onElementFailed(): a server fails its producer task and a source fails its
-// consumer. The failure is local and must not be reported as a closed
-// endpoint. A closed endpoint tells a server that its consumer is gone, and
-// the producer task then finishes without the rows the server dropped. The
+// Runs 'element's process(). An exception fails only that element, through
+// Communicator::failElement(): a server fails its producer task and a source
+// fails its consumer. The failure is local and must not be reported as a
+// closed endpoint. A closed endpoint tells a server that its consumer is gone,
+// and the producer task then finishes without the rows the server dropped. The
 // loop serves every exchange on this worker, so one element's failure, such as
 // a post that throws, must not stop it.
 void processElement(CommElement& element) {
@@ -137,15 +138,26 @@ void processElement(CommElement& element) {
   }
   LOG(ERROR) << "UCX exchange element failed on the Communicator thread: "
              << error;
-  try {
-    element.onElementFailed(error);
-  } catch (const std::exception& e) {
-    LOG(ERROR) << "Cannot end a failed UCX exchange element: " << e.what();
-  } catch (...) {
-    LOG(ERROR) << "Cannot end a failed UCX exchange element: unknown exception";
-  }
+  Communicator::failElement(element, error);
 }
 } // namespace
+
+/*static*/
+void Communicator::failElement(
+    CommElement& element,
+    std::string_view error) noexcept {
+  try {
+    element.onElementFailed(error);
+    return;
+  } catch (const std::exception& e) {
+    LOG(FATAL) << "Cannot fail a UCX exchange element, whose query would hang: "
+               << e.what() << ". Its failure: " << error;
+  } catch (...) {
+    LOG(FATAL) << "Cannot fail a UCX exchange element, whose query would hang: "
+                  "unknown exception. Its failure: "
+               << error;
+  }
+}
 
 /// @brief Run doesn't return until stop() is called.
 /// All operations of the communicator will be carried out in the thread
@@ -309,9 +321,14 @@ void Communicator::run() {
       } else {
         worker_->progress();
       }
-    } catch (ucxx::IOError& e) {
-      LOG(ERROR) << "In Communicator main loop UCXX Exception: " << e.what();
-      throw;
+    } catch (const std::exception& e) {
+      // Failures of single channels are handled inside the steps. One that
+      // reaches here concerns state that every exchange on this worker shares,
+      // such as the UCX worker, its endpoints or the close receive, so the
+      // worker cannot go on exchanging data.
+      LOG(FATAL) << "UCX exchange Communicator loop failed: " << e.what();
+    } catch (...) {
+      LOG(FATAL) << "UCX exchange Communicator loop failed: unknown exception";
     }
   }
   VLOG(3) << "Communicator stopping.";
@@ -357,6 +374,9 @@ void Communicator::handleCloseReceives() {
       } else {
         const auto& key = std::get<PartitionKey>(decoded);
         VLOG(2) << "Received the close message for " << key.toString();
+        // The consumer has left, so its query no longer needs this
+        // destination: a release that fails leaves the producer task running
+        // only until the query ends.
         try {
           UcxOutputQueueManager::getInstanceRef()->consumerGone(
               key.taskId, static_cast<int>(key.destination));
@@ -365,6 +385,11 @@ void Communicator::handleCloseReceives() {
               << "Cannot release a UCX exchange destination closed by its "
                  "consumer: "
               << key.toString() << ": " << e.what();
+        } catch (...) {
+          LOG(ERROR)
+              << "Cannot release a UCX exchange destination closed by its "
+                 "consumer: "
+              << key.toString() << ": unknown exception";
         }
       }
     } else if (status != UCS_ERR_CANCELED) {
@@ -525,13 +550,16 @@ void Communicator::runPostedActions() {
     actions.swap(postedActions_);
   }
   for (auto& action : actions) {
-    // An action that throws must not end the Communicator loop, which serves
-    // every query on this worker.
+    // An action fails or releases a task. If it throws, that task may never
+    // fail or finish, and its query hangs: end the worker instead.
     try {
       action();
     } catch (const std::exception& e) {
-      LOG(ERROR) << "Action posted to the Communicator loop failed: "
+      LOG(FATAL) << "Action posted to the Communicator loop failed: "
                  << e.what();
+    } catch (...) {
+      LOG(FATAL) << "Action posted to the Communicator loop failed: unknown "
+                    "exception";
     }
   }
 }

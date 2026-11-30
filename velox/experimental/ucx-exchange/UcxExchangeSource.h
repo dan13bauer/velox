@@ -275,7 +275,8 @@ class UcxExchangeSource
       void (UcxExchangeSource::*handler)(ucs_status_t, std::shared_ptr<void>));
 
   // Ends the source with a transport error that names 'error', which a
-  // completion handler threw. Does not throw.
+  // completion handler threw. Ends the worker process if the source cannot
+  // end, since its query would hang.
   void failCompletion(std::string_view error) noexcept;
 
   // Sends the close message to the server. Does not wait for the send to

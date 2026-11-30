@@ -15,6 +15,9 @@
  */
 #include "velox/experimental/ucx-exchange/EndpointRef.h"
 #include <fmt/format.h>
+#include <glog/logging.h>
+#include "velox/common/base/Exceptions.h"
+#include "velox/common/testutil/TestValue.h"
 #include "velox/experimental/ucx-exchange/Communicator.h"
 
 namespace facebook::velox::ucx_exchange {
@@ -75,9 +78,31 @@ void EndpointRef::closeAndDrainCommunicators() {
   const auto reason =
       fmt::format("UCX endpoint closed: {}", ucs_status_string(closeStatus_));
   for (auto& weakElem : localCopy) {
-    if (std::shared_ptr<CommElement> spt = weakElem.lock()) {
-      spt->onEndpointClosed(reason);
+    std::shared_ptr<CommElement> spt = weakElem.lock();
+    if (spt == nullptr) {
+      continue;
     }
+    // An element that throws is failed, so that its query fails, and the
+    // others still learn that the endpoint closed.
+    std::string error;
+    try {
+      common::testutil::TestValue::adjust(
+          "facebook::velox::ucx_exchange::EndpointRef::closeAndDrainCommunicators",
+          spt.get());
+      spt->onEndpointClosed(reason);
+      continue;
+    } catch (const VeloxException& e) {
+      // what() of a VeloxException carries its context and stack trace.
+      error = e.message();
+    } catch (const std::exception& e) {
+      error = e.what();
+    } catch (...) {
+      error = "unknown exception";
+    }
+    LOG(ERROR) << "Cannot tell a UCX exchange element that its endpoint "
+                  "closed: "
+               << error;
+    Communicator::failElement(*spt, error);
   }
   // localCopy is destroyed here, releasing all weak_ptrs.
 }

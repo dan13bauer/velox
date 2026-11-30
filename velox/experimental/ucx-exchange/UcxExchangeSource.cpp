@@ -298,8 +298,15 @@ void UcxExchangeSource::failCompletion(std::string_view error) noexcept {
     end(ChannelOutcome::transportError(formatError(
         "Failed to handle a UCX completion from producer,", error)));
   } catch (const std::exception& e) {
-    LOG(ERROR) << toString()
-               << " cannot end after a failed UCX completion: " << e.what();
+    LOG(FATAL) << toString()
+               << " cannot end after a failed UCX completion, its query would "
+                  "hang: "
+               << e.what() << ". Its failure: " << error;
+  } catch (...) {
+    LOG(FATAL) << toString()
+               << " cannot end after a failed UCX completion, its query would "
+                  "hang: unknown exception. Its failure: "
+               << error;
   }
 }
 

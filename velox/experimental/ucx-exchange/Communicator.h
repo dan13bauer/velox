@@ -138,6 +138,15 @@ class Communicator {
   /// inside UCX progress.
   void postToLoop(std::function<void()> action);
 
+  /// Fails 'element' with 'error' through onElementFailed(), so that its query
+  /// fails. Ends the worker process if that throws too: an element that is
+  /// neither ended nor failed would hang its query until the query's time
+  /// limit, since none of the query's tasks reports a failure to the
+  /// coordinator. Called on the Communicator thread.
+  static void failElement(
+      CommElement& element,
+      std::string_view error) noexcept;
+
   /// Returns a channel ID that no live source on this worker uses, for the
   /// tags of a new source's channel. IDs come from a 32-bit counter that skips
   /// the IDs in use and 0, so an ID returns only after 2^32 allocations, and a
