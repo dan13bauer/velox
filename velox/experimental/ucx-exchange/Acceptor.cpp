@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstring>
 
+#include "velox/common/testutil/TestValue.h"
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/ucx-exchange/Communicator.h"
 #include "velox/experimental/ucx-exchange/EndpointRef.h"
@@ -91,6 +92,10 @@ void sendHandshakeResponse(
                 // output queue to the Communicator loop: releasing a
                 // destination can finish the producer's Task.
                 try {
+                  common::testutil::TestValue::adjust(
+                      "facebook::velox::ucx_exchange::Acceptor::"
+                      "sendHandshakeResponse",
+                      &status);
                   if (!Acceptor::isResponseLost(status, key)) {
                     return;
                   }

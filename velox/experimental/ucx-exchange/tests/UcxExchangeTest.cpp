@@ -4665,12 +4665,32 @@ TEST_F(UcxExchangeFocusedTest, terminalMetadataCancellationBeforeTaskInit) {
           *session->task, TaskState::kFinished, 3'000'000));
 }
 
-// A consumer that sends its handshake and closes its endpoint before the
-// producer's worker sends the response is gone for good, and no close message
-// will follow. The worker releases the destination, whether its response send
-// fails or the close of the endpoint reaches it first, so that the producer
-// finishes once its drivers do.
-TEST_F(UcxExchangeFocusedTest, lostHandshakeResponseReleasesDestination) {
+// A handshake response whose send is lost, with the consumer's endpoint still
+// open, releases the destination: the consumer never learns that its handshake
+// succeeded and sends no close message, so the producer's worker reports the
+// consumer gone. Otherwise the producer waits for a reader that never comes.
+// The send's status is overwritten, so that only the report of the lost
+// response, and not the close of an endpoint, can release the destination.
+DEBUG_ONLY_TEST_F(
+    UcxExchangeFocusedTest,
+    lostHandshakeResponseReleasesDestination) {
+  using common::testutil::TestValue;
+  const bool testValuesEnabled = TestValue::enabled();
+  TestValue::enable();
+  SCOPE_EXIT {
+    if (!testValuesEnabled) {
+      TestValue::disable();
+    }
+  };
+  std::atomic<bool> injected{false};
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::ucx_exchange::Acceptor::sendHandshakeResponse",
+      std::function<void(ucs_status_t*)>([&](ucs_status_t* status) {
+        if (!injected.exchange(true)) {
+          *status = UCS_ERR_IO_ERROR;
+        }
+      }));
+
   const auto taskId = getUniqueTaskPrefix() + "lostHandshakeResponse";
   auto task = makeProducerTask(taskId, pool_.get());
   queueManager()->initializeTask(
@@ -4682,22 +4702,29 @@ TEST_F(UcxExchangeFocusedTest, lostHandshakeResponseReleasesDestination) {
     queueManager()->removeTask(taskId);
   };
 
-  {
-    auto peer = FakeUcxPeer::connect(
-        "127.0.0.1", Communicator::getInstance()->getListenerPort());
-    HandshakeMsg handshake{};
-    handshake.channelId = 42;
-    std::memcpy(
-        handshake.taskId,
-        taskId.data(),
-        std::min(taskId.size(), sizeof(handshake.taskId) - 1));
-    handshake.destination = 0;
-    peer->sendAm(&handshake, sizeof(handshake), Communicator::kAmCallbackId);
-    // The peer closes its endpoint here, without waiting for the response.
-  }
+  auto peer = FakeUcxPeer::connect(
+      "127.0.0.1", Communicator::getInstance()->getListenerPort());
+  HandshakeMsg handshake{};
+  handshake.channelId = 42;
+  std::memcpy(
+      handshake.taskId,
+      taskId.data(),
+      std::min(taskId.size(), sizeof(handshake.taskId) - 1));
+  handshake.destination = 0;
+  peer->sendAm(&handshake, sizeof(handshake), Communicator::kAmCallbackId);
+  // The peer receives the response, so that the send completes also when every
+  // send goes by rendezvous, and stays connected until the end of the test.
+  ASSERT_EQ(
+      peer->receiveTag(
+              getHandshakeResponseTag(42),
+              sizeof(HandshakeResponse),
+              std::chrono::seconds(3))
+          .first,
+      UCS_OK);
   EXPECT_TRUE(waitUntil(
       [&]() { return destinationState(taskId) == DestinationState::kReleased; },
       std::chrono::milliseconds(3'000)));
+  EXPECT_TRUE(injected.load());
   queueManager()->noMoreData(taskId);
   EXPECT_TRUE(waitForOutputFinished(taskId));
   EXPECT_TRUE(
