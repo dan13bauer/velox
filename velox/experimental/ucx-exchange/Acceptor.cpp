@@ -375,7 +375,7 @@ void Acceptor::unregisterEndpointRef(
     const std::shared_ptr<EndpointRef>& endpointRef) {
   // By value, not by handle: UCXX no longer reports the handle once the
   // endpoint is closed.
-  std::erase_if(handleToEndpointRef_, [&](const auto& entry) {
+  folly::erase_if(handleToEndpointRef_, [&](const auto& entry) {
     return entry.second == endpointRef;
   });
 }

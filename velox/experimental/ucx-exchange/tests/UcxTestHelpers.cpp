@@ -23,6 +23,7 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <folly/ScopeGuard.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
+#include <folly/synchronization/Baton.h>
 #include <rmm/device_buffer.hpp>
 #include <chrono>
 #include <condition_variable>
@@ -454,6 +455,46 @@ std::vector<std::string> getStringCol(
   }
   return str_vec; // rely on the compiler's Return-Value-Optimization to avoid a
                   // vector copy.
+}
+
+std::unique_ptr<cudf::packed_columns> makePackedColumns(vector_size_t numRows) {
+  auto stream = cuda::stream_ref{cudaStream_t{cudaStreamDefault}};
+  auto table = makeTable(numRows, UcxTestData::kTestRowType, stream);
+  auto packed =
+      std::make_unique<cudf::packed_columns>(cudf::pack(table->view(), stream));
+  stream.sync();
+  return packed;
+}
+
+UcxExchangeQueue::SourceId addSource(UcxExchangeQueue& queue) {
+  std::lock_guard<std::mutex> l(queue.mutex());
+  return queue.addSourceLocked();
+}
+
+PackedTableWithStreamPtr dequeue(UcxExchangeQueue& queue, bool& atEnd) {
+  std::lock_guard<std::mutex> l(queue.mutex());
+  ContinueFuture future = ContinueFuture::makeEmpty();
+  ContinuePromise stalePromise = ContinuePromise::makeEmpty();
+  return queue.dequeueLocked(0, &atEnd, &future, &stalePromise);
+}
+
+void runConcurrently(
+    const std::function<void()>& first,
+    const std::function<void()>& second) {
+  folly::Baton<> startFirst;
+  folly::Baton<> startSecond;
+  std::thread firstThread([&] {
+    startFirst.wait();
+    first();
+  });
+  std::thread secondThread([&] {
+    startSecond.wait();
+    second();
+  });
+  startFirst.post();
+  startSecond.post();
+  firstThread.join();
+  secondThread.join();
 }
 
 } // namespace facebook::velox::ucx_exchange

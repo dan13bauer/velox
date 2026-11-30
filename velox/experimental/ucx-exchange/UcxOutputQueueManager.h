@@ -16,12 +16,12 @@
 #pragma once
 
 #include <cudf/contiguous_split.hpp>
+#include <folly/container/F14Map.h>
 #include <velox/exec/OutputBufferManager.h>
 #include <velox/exec/Task.h>
 #include <chrono>
 #include <functional>
 #include <string_view>
-#include <unordered_map>
 #include "velox/experimental/ucx-exchange/UcxQueues.h"
 
 namespace facebook::velox::ucx_exchange {
@@ -149,6 +149,10 @@ class UcxOutputQueueManager : public exec::OutputBufferManager {
       const std::shared_ptr<UcxOutputQueue>& outputQueue,
       int destination);
 
+  /// Returns the number of servers bound to the output queue of 'taskId', or 0
+  /// if the task has none. For tests.
+  int32_t numBoundReaders(std::string_view taskId);
+
   /// Returns true if the given task can use intra-node transfer.
   /// Returns false if the task is not yet initialized (a Pending output queue
   /// created by early sink connections) or if the task uses broadcast mode
@@ -204,7 +208,7 @@ class UcxOutputQueueManager : public exec::OutputBufferManager {
   std::shared_ptr<UcxOutputQueue> getQueue(std::string_view taskId);
 
   using OutputQueueMap =
-      std::unordered_map<std::string, std::shared_ptr<UcxOutputQueue>>;
+      folly::F14FastMap<std::string, std::shared_ptr<UcxOutputQueue>>;
 
   // Erases from 'outputQueues' the Removed output queues whose Task is gone and
   // that have no bound server, and the Pending ones with no bound server that

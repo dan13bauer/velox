@@ -50,9 +50,6 @@ using namespace std::chrono_literals;
 namespace facebook::velox::ucx_exchange {
 namespace {
 
-// UcxExchangeSource connects to the split URL's port + 3.
-constexpr uint16_t kSplitUrlPortOffset{3};
-
 // The channel ID that a fake consumer sends in its handshake. The fake peer has
 // its own worker, so no source of the Communicator competes for its tags.
 constexpr uint32_t kChannelId{42};
@@ -141,7 +138,7 @@ class UcxProtocolVersionTest : public UcxExchangeTestBase {
     client->addRemoteTaskId(
         fmt::format(
             "http://127.0.0.1:{}/v1/task/{}/results/0",
-            ucxPort - kSplitUrlPortOffset,
+            ucxPort - UcxExchangeSource::kListenerPortOffset,
             taskId));
     client->noMoreRemoteTasks();
     return client;
@@ -223,7 +220,7 @@ TEST_F(UcxProtocolVersionTest, silentProducerTimesOut) {
   const auto taskId = getUniqueTaskPrefix() + "silentProducer";
   const PartitionKey key{taskId, 0};
   const auto port = exec::test::Ports::findFreePort();
-  ASSERT_GT(port, kSplitUrlPortOffset);
+  ASSERT_GT(port, UcxExchangeSource::kListenerPortOffset);
   auto peer = FakeUcxPeer::listen(port);
   auto client = makeClient(port, taskId);
 
@@ -359,7 +356,7 @@ TEST_F(UcxProtocolVersionTest, otherVersionIsRejected) {
   {
     const auto taskId = getUniqueTaskPrefix() + "otherVersionProducer";
     const auto port = exec::test::Ports::findFreePort();
-    ASSERT_GT(port, kSplitUrlPortOffset);
+    ASSERT_GT(port, UcxExchangeSource::kListenerPortOffset);
     auto peer = FakeUcxPeer::listen(port);
     auto client = makeClient(port, taskId);
 
@@ -445,7 +442,7 @@ TEST_F(UcxProtocolVersionTest, malformedHandshakeIsRejected) {
 TEST_F(UcxProtocolVersionTest, malformedHandshakeRejectionFailsSource) {
   const auto taskId = getUniqueTaskPrefix() + "malformedHandshakeProducer";
   const auto port = exec::test::Ports::findFreePort();
-  ASSERT_GT(port, kSplitUrlPortOffset);
+  ASSERT_GT(port, UcxExchangeSource::kListenerPortOffset);
   auto peer = FakeUcxPeer::listen(port);
   auto client = makeClient(port, taskId);
 
@@ -499,7 +496,7 @@ TEST_F(UcxProtocolVersionTest, shortHandshakeIsDropped) {
 TEST_F(UcxProtocolVersionTest, undecodableMessageFailsConsumer) {
   const auto taskId = getUniqueTaskPrefix() + "undecodable";
   const auto port = exec::test::Ports::findFreePort();
-  ASSERT_GT(port, kSplitUrlPortOffset);
+  ASSERT_GT(port, UcxExchangeSource::kListenerPortOffset);
   auto peer = FakeUcxPeer::listen(port);
   auto client = makeClient(port, taskId);
 

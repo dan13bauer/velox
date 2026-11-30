@@ -90,7 +90,9 @@ class UcxExchangeClient : public exec::ExchangeClient {
 
   std::unordered_set<std::string> remoteTaskIds_;
   // The sources added before close(), by the id of their entry in 'queue_'.
-  // close() removes the sources it closes. Guarded by queue_->mutex().
+  // close() removes the sources it closes. Guarded by queue_->mutex(). Ordered
+  // by source ID, so that toString() and toJson() list the sources in a stable
+  // order.
   std::map<UcxExchangeQueue::SourceId, std::shared_ptr<UcxExchangeSource>>
       sources_;
 

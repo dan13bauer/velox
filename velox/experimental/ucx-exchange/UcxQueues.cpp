@@ -303,6 +303,11 @@ void UcxOutputQueue::addBoundReader() {
   ++numBoundReaders_;
 }
 
+int32_t UcxOutputQueue::numBoundReaders() {
+  std::lock_guard<std::mutex> l(mutex_);
+  return numBoundReaders_;
+}
+
 bool UcxOutputQueue::removeBoundReader(int destination) {
   // Destroyed after the lock is released.
   std::function<void()> onReleased;

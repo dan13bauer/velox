@@ -22,6 +22,7 @@
 #include <folly/Executor.h>
 #include <chrono>
 #include <cuda/stream>
+#include <functional>
 #include <memory>
 #include <string_view>
 #include <vector>
@@ -30,6 +31,7 @@
 #include "velox/exec/Task.h"
 #include "velox/exec/tests/utils/PlanBuilder.h"
 #include "velox/experimental/cudf/vector/CudfVector.h"
+#include "velox/experimental/ucx-exchange/UcxExchangeQueue.h"
 #include "velox/experimental/ucx-exchange/tests/UcxTestData.h"
 
 #include <cudf/binaryop.hpp>
@@ -152,6 +154,23 @@ std::unique_ptr<cudf::table> makeTable(
     std::size_t numRows,
     facebook::velox::RowTypePtr rowType,
     cuda::stream_ref stream);
+
+/// Packs a 'numRows'-row table of UcxTestData::kTestRowType, as a producer
+/// would enqueue it.
+std::unique_ptr<cudf::packed_columns> makePackedColumns(vector_size_t numRows);
+
+/// Adds a source to 'queue' under the queue's lock and returns its ID.
+UcxExchangeQueue::SourceId addSource(UcxExchangeQueue& queue);
+
+/// Dequeues one table from 'queue' for consumer 0, with the queue's lock held.
+/// Sets 'atEnd' if the consumer has reached the end.
+PackedTableWithStreamPtr dequeue(UcxExchangeQueue& queue, bool& atEnd);
+
+/// Runs 'first' and 'second' on two threads that start together, and returns
+/// once both have finished.
+void runConcurrently(
+    const std::function<void()>& first,
+    const std::function<void()>& second);
 
 /// @brief testing utility for dumping the contents of a string column.
 /// @param str_column_view The string column view to be dumped.

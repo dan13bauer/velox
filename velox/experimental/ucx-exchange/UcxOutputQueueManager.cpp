@@ -221,6 +221,11 @@ void UcxOutputQueueManager::releaseReader(
   });
 }
 
+int32_t UcxOutputQueueManager::numBoundReaders(std::string_view taskId) {
+  auto queue = getQueueIfExists(taskId);
+  return queue != nullptr ? queue->numBoundReaders() : 0;
+}
+
 bool UcxOutputQueueManager::canUseIntraNode(std::string_view taskId) {
   auto queue = getQueueIfExists(taskId);
   return queue && queue->isInitialized() &&
