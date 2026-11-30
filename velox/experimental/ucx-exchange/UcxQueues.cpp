@@ -184,27 +184,36 @@ bool hasEnded(DestinationState state) {
 
 // Posts Task::setAllOutputConsumed() to the executor of the task's query, so
 // that the task's teardown, which it can run synchronously, does not run on the
-// thread that finished the output, such as the Communicator thread. The posted
-// function holds 'task'. Without an executor, or if the executor rejects the
-// post, finishes the task on this thread: a finished task that is never told
-// holds up its query until the coordinator's timeout.
+// thread that finished the output, such as the Communicator thread. The post
+// takes 'task', the caller's only reference: a removal that drops the output
+// queue's reference meanwhile then cannot leave ~Task to this thread. Without
+// an executor, or if the executor rejects the post, finishes the task on this
+// thread: a finished task that is never told holds up its query until the
+// coordinator's timeout.
 void finishTaskOnExecutor(std::shared_ptr<exec::Task> task) {
   auto* executor = task->queryCtx()->executor();
   if (executor == nullptr) {
     LOG(WARNING) << "UCX producer task " << task->taskId()
                  << " has no executor; finishing it on this thread";
-  } else {
-    try {
-      executor->add([task]() { task->setAllOutputConsumed(); });
-      return;
-    } catch (const std::exception& e) {
-      LOG(WARNING) << "Cannot post the finish of UCX producer task "
-                   << task->taskId()
-                   << " to its executor; finishing it on this thread: "
-                   << e.what();
-    }
+    task->setAllOutputConsumed();
+    return;
   }
-  task->setAllOutputConsumed();
+  // Read before the post moves the task. A rejected post may destroy its
+  // function, and with it the task if no one else holds it; then no one waits
+  // for the finish.
+  const auto taskId = task->taskId();
+  std::weak_ptr<exec::Task> weakTask = task;
+  try {
+    executor->add([task = std::move(task)]() { task->setAllOutputConsumed(); });
+    return;
+  } catch (const std::exception& e) {
+    LOG(WARNING) << "Cannot post the finish of UCX producer task " << taskId
+                 << " to its executor; finishing it on this thread: "
+                 << e.what();
+  }
+  if (auto lockedTask = weakTask.lock()) {
+    lockedTask->setAllOutputConsumed();
+  }
 }
 } // namespace
 
