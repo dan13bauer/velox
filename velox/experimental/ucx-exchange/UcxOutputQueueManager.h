@@ -113,7 +113,13 @@ class UcxOutputQueueManager : public exec::OutputBufferManager {
   /// have been fetched and acknowledged.
   bool isFinished(std::string_view taskId);
 
-  /// @brief
+  /// Releases 'destination' without its consumer: a producer that discards its
+  /// output, as UcxPartitionedOutput does on rmm::bad_alloc, decides a
+  /// producer error for an Open or Unpublished destination, which its reader
+  /// gets; the server calls it once the send of the end message completed,
+  /// which leaves the Ended destination's clean end. Unlike
+  /// OutputBuffer::deleteResults(), it is not how a consumer that is done
+  /// leaves: that is consumerGone().
   void deleteResults(std::string_view taskId, int destination);
 
   /// @brief For tests: bindReader() followed by UcxOutputQueue::getData() for

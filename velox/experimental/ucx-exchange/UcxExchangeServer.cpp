@@ -158,7 +158,7 @@ void UcxExchangeServer::process() {
       communicator_->addToWorkQueue(getSelfPtr());
       break;
     case ServerState::ReadyToTransfer: {
-      // Fetch the data from UcxQueueManager and store it in the dataPtr_;
+      // Fetch the data from UcxOutputQueueManager and store it in the dataPtr_;
       setState(ServerState::WaitingForDataFromQueue);
       // Register the callback with the destination queue to get data. If the
       // task's output queue is still Pending, the callback is triggered once
@@ -552,7 +552,9 @@ void UcxExchangeServer::onSendsCompleted() {
   }
 
   if (dataContext_ == nullptr) {
-    // The consumer received the end message.
+    // UCX has taken the end message: a send completes once its buffer can be
+    // reused, not once the consumer has it. A consumer that does not get it
+    // fails through its endpoint.
     VLOG(3) << "@" << partitionKey_.taskId
             << " Finished transferring partition for task "
             << partitionKey_.toString();

@@ -348,10 +348,10 @@ class UcxExchangeSource
   // closed and is still in the handshake then ends.
   std::atomic<bool> handshakeDeadlineExpired_{false};
 
-  // True if the server detected that this source is on the same node.
+  // True if the server detected that this source runs in its process.
   // Set from the isIntraNodeTransfer flag in HandshakeResponse, which the
-  // server determines by comparing this source's listener address (sent in
-  // HandshakeMsg) with its own Communicator's listener address.
+  // producer's Acceptor sets if the worker ID sent in HandshakeMsg is its own
+  // Communicator's.
   // When true, intra-node transfer optimizations bypass UCXX transfers.
   bool isIntraNodeTransfer_{false};
 

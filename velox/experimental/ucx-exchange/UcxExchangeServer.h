@@ -56,8 +56,9 @@ class UcxExchangeServer
   /// @param communicator The Communicator instance.
   /// @param endpointRef The endpoint reference for UCXX communication.
   /// @param key The partition key identifying the data to serve.
-  /// @param isIntraNodeTransfer True if the source is on the same node,
-  ///        determined by checking if the peer's IP is in the local IP set.
+  /// @param isIntraNodeTransfer True if the source runs in this process: the
+  ///        Acceptor found the handshake's worker ID equal to its own, with
+  ///        cudf.intra_node_exchange on.
   /// @param channelId The channel ID that the source sent in its handshake,
   ///        the upper 32 bits of the metadata and data tags.
   static std::shared_ptr<UcxExchangeServer> create(
@@ -148,9 +149,9 @@ class UcxExchangeServer
   // the metadata and data tags.
   const uint32_t channelId_;
 
-  // True if server and source are on the same node (determined by checking
-  // if peer's actual IP is in the local IP set). When true, data is passed
-  // via IntraNodeTransferRegistry instead of UCXX transfer.
+  // True if the source runs in this process, as the Acceptor decided from the
+  // handshake's worker ID. When true, data is passed via
+  // IntraNodeTransferRegistry instead of UCXX transfer.
   bool isIntraNodeTransfer_{false};
 
   std::atomic<ServerState> state_;
@@ -198,7 +199,7 @@ class UcxExchangeServer
   std::shared_ptr<ucxx::Request> dataRequest_{nullptr};
 
   std::chrono::time_point<std::chrono::high_resolution_clock> sendStart_;
-  std::size_t bytes_;
+  std::size_t bytes_{0};
 
   std::shared_ptr<UcxOutputQueueManager> queueMgr_;
 

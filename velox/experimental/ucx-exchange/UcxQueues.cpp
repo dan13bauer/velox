@@ -79,18 +79,6 @@ void UcxDestinationQueue::enqueueBack(
   queue_.push_back(QueuedPage{std::move(data), numRows});
 }
 
-void UcxDestinationQueue::enqueueFront(
-    std::shared_ptr<cudf::packed_columns> data,
-    vector_size_t numRows) {
-  // ignore nullptr.
-  if (data == nullptr) {
-    return;
-  }
-
-  // insert at the front.
-  queue_.push_front(QueuedPage{std::move(data), numRows});
-}
-
 std::optional<ReaderStep> UcxDestinationQueue::getData(ReaderCallback notify) {
   if (queue_.empty()) {
     // delay notification.

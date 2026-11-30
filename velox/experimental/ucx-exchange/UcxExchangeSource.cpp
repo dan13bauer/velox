@@ -31,6 +31,7 @@
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/exec/GpuResources.h"
 #include "velox/experimental/cudf/exec/Utilities.h"
+#include "velox/experimental/ucx-exchange/ExceptionMessage.h"
 #include "velox/experimental/ucx-exchange/IntraNodeTransferRegistry.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeSource.h"
 
@@ -310,14 +311,8 @@ ucxx::RequestCallbackUserFunction UcxExchangeSource::completionCallback(
     }
     try {
       std::invoke(handler, *self, status, std::move(arg));
-      return;
-    } catch (const VeloxException& e) {
-      // what() of a VeloxException carries its context and stack trace.
-      self->failCompletion(e.message());
-    } catch (const std::exception& e) {
-      self->failCompletion(e.what());
     } catch (...) {
-      self->failCompletion("unknown exception");
+      self->failCompletion(exceptionMessage(std::current_exception()));
     }
   };
 }
@@ -326,16 +321,13 @@ void UcxExchangeSource::failCompletion(std::string_view error) noexcept {
   try {
     end(ChannelOutcome::transportError(formatError(
         "Failed to handle a UCX completion from producer,", error)));
-  } catch (const std::exception& e) {
-    LOG(FATAL) << toString()
-               << " cannot end after a failed UCX completion, its query would "
-                  "hang: "
-               << e.what() << ". Its failure: " << error;
   } catch (...) {
-    LOG(FATAL) << toString()
-               << " cannot end after a failed UCX completion, its query would "
-                  "hang: unknown exception. Its failure: "
-               << error;
+    endWorker(
+        fmt::format(
+            "{} cannot end after a failed UCX completion, its query would hang",
+            toString()),
+        std::current_exception(),
+        error);
   }
 }
 
@@ -558,10 +550,8 @@ bool UcxExchangeSource::connect() {
     if (epRef == nullptr) {
       connectError = "no endpoint";
     }
-  } catch (const VeloxException& e) {
-    connectError = e.message();
-  } catch (const std::exception& e) {
-    connectError = e.what();
+  } catch (...) {
+    connectError = exceptionMessage(std::current_exception());
   }
   if (connectError.has_value()) {
     end(ChannelOutcome::transportError(
@@ -750,12 +740,8 @@ void UcxExchangeSource::onMetadata(
     std::optional<std::string> decodeError;
     try {
       message = decodeProducerMessage(metadataMsg->data(), kMaxMetaBufSize);
-    } catch (const VeloxException& e) {
-      // what() of a VeloxException carries its context and stack trace, which
-      // do not belong in a query's error.
-      decodeError = e.message();
-    } catch (const std::exception& e) {
-      decodeError = e.what();
+    } catch (...) {
+      decodeError = exceptionMessage(std::current_exception());
     }
     if (decodeError.has_value()) {
       end(ChannelOutcome::transportError(

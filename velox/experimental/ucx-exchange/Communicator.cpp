@@ -26,6 +26,7 @@
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/ucx-exchange/CommElement.h"
 #include "velox/experimental/ucx-exchange/EndpointRef.h"
+#include "velox/experimental/ucx-exchange/ExceptionMessage.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeModules.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeProtocol.h"
 #include "velox/experimental/ucx-exchange/UcxOutputQueueManager.h"
@@ -95,10 +96,9 @@ std::shared_ptr<Communicator> Communicator::getInstance() {
   // Runs inside UCX progress, which an exception must not leave.
   try {
     instance->listenerCallback(conn_request);
-  } catch (const std::exception& e) {
-    LOG(ERROR) << "Cannot accept a UCX exchange connection: " << e.what();
   } catch (...) {
-    LOG(ERROR) << "Cannot accept a UCX exchange connection: unknown exception";
+    LOG(ERROR) << "Cannot accept a UCX exchange connection: "
+               << exceptionMessage(std::current_exception());
   }
 }
 
@@ -130,13 +130,8 @@ void processElement(CommElement& element) {
   try {
     element.process();
     return;
-  } catch (const VeloxException& e) {
-    // what() of a VeloxException carries its context and stack trace.
-    error = e.message();
-  } catch (const std::exception& e) {
-    error = e.what();
   } catch (...) {
-    error = "unknown exception";
+    error = exceptionMessage(std::current_exception());
   }
   LOG(ERROR) << "UCX exchange element failed on the Communicator thread: "
              << error;
@@ -150,14 +145,11 @@ void Communicator::failElement(
     std::string_view error) noexcept {
   try {
     element.onElementFailed(error);
-    return;
-  } catch (const std::exception& e) {
-    LOG(FATAL) << "Cannot fail a UCX exchange element, whose query would hang: "
-               << e.what() << ". Its failure: " << error;
   } catch (...) {
-    LOG(FATAL) << "Cannot fail a UCX exchange element, whose query would hang: "
-                  "unknown exception. Its failure: "
-               << error;
+    endWorker(
+        "Cannot fail a UCX exchange element, whose query would hang",
+        std::current_exception(),
+        error);
   }
 }
 
@@ -277,14 +269,15 @@ void Communicator::run() {
       } else {
         worker_->progress();
       }
-    } catch (const std::exception& e) {
+    } catch (...) {
       // Failures of single channels are handled inside the steps. One that
       // reaches here concerns state that every exchange on this worker shares,
       // such as the UCX worker, its endpoints or the close receive, so the
       // worker cannot go on exchanging data.
-      LOG(FATAL) << "UCX exchange Communicator loop failed: " << e.what();
-    } catch (...) {
-      LOG(FATAL) << "UCX exchange Communicator loop failed: unknown exception";
+      endWorker(
+          "UCX exchange Communicator loop failed",
+          std::current_exception(),
+          /*failure=*/"");
     }
   }
   VLOG(3) << "Communicator stopping.";
@@ -345,16 +338,12 @@ void Communicator::handleCloseReceives() {
         try {
           UcxOutputQueueManager::getInstanceRef()->consumerGone(
               key.taskId, static_cast<int>(key.destination));
-        } catch (const std::exception& e) {
-          LOG(ERROR)
-              << "Cannot release a UCX exchange destination closed by its "
-                 "consumer: "
-              << key.toString() << ": " << e.what();
         } catch (...) {
           LOG(ERROR)
               << "Cannot release a UCX exchange destination closed by its "
                  "consumer: "
-              << key.toString() << ": unknown exception";
+              << key.toString() << ": "
+              << exceptionMessage(std::current_exception());
         }
       }
     } else if (status != UCS_ERR_CANCELED) {
@@ -514,7 +503,7 @@ void Communicator::postToLoop(std::function<void()> action) {
 }
 
 void Communicator::runPostedActions() {
-  std::deque<std::function<void()>> actions;
+  std::vector<std::function<void()>> actions;
   {
     std::lock_guard<std::mutex> lock(postedActionsMutex_);
     actions.swap(postedActions_);
@@ -524,12 +513,11 @@ void Communicator::runPostedActions() {
     // fail or finish, and its query hangs: end the worker instead.
     try {
       action();
-    } catch (const std::exception& e) {
-      LOG(FATAL) << "Action posted to the Communicator loop failed: "
-                 << e.what();
     } catch (...) {
-      LOG(FATAL) << "Action posted to the Communicator loop failed: unknown "
-                    "exception";
+      endWorker(
+          "Action posted to the Communicator loop failed",
+          std::current_exception(),
+          /*failure=*/"");
     }
   }
 }

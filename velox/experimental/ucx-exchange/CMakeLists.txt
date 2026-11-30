@@ -27,6 +27,7 @@ set(
   Communicator.cpp
   Acceptor.cpp
   EndpointRef.cpp
+  ExceptionMessage.cpp
   NetUtil.cpp
   IntraNodeTransferRegistry.cpp
 )

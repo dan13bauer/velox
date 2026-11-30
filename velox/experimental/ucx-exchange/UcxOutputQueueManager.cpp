@@ -19,6 +19,7 @@
 #include <cudf/io/types.hpp>
 #include <cudf/table/table.hpp>
 #include <rmm/exec_policy.hpp>
+#include "velox/experimental/ucx-exchange/ExceptionMessage.h"
 #include "velox/experimental/ucx-exchange/IntraNodeTransferRegistry.h"
 
 namespace facebook::velox::ucx_exchange {
@@ -277,15 +278,7 @@ std::string taskErrorMessage(const exec::Task& task) {
   if (error == nullptr) {
     return "";
   }
-  try {
-    std::rethrow_exception(error);
-  } catch (const VeloxException& e) {
-    return e.message();
-  } catch (const std::exception& e) {
-    return e.what();
-  } catch (...) {
-    return "<Unknown exception type>";
-  }
+  return exceptionMessage(error);
 }
 } // namespace
 

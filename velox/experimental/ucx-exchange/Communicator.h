@@ -21,7 +21,6 @@
 #include <ucxx/api.h>
 #include <chrono>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <mutex>
 #include <random>
@@ -301,8 +300,10 @@ class Communicator {
   // Protects postedActions_.
   std::mutex postedActionsMutex_;
 
-  // Actions that postToLoop() added and run() has not run yet.
-  std::deque<std::function<void()>> postedActions_;
+  // Actions that postToLoop() added and run() has not run yet, in order. A
+  // vector, which unlike a std::deque allocates nothing while empty: run()
+  // swaps it out on every pass of the loop.
+  std::vector<std::function<void()>> postedActions_;
 
   // The buffer 'closeReceive_' receives into, of kMaxControlMessageSize bytes.
   // The request owns it too, as its callback data. Declared before

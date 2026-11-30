@@ -19,6 +19,7 @@
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/testutil/TestValue.h"
 #include "velox/experimental/ucx-exchange/Communicator.h"
+#include "velox/experimental/ucx-exchange/ExceptionMessage.h"
 
 namespace facebook::velox::ucx_exchange {
 
@@ -91,13 +92,8 @@ void EndpointRef::closeAndDrainCommunicators() {
           spt.get());
       spt->onEndpointClosed(reason);
       continue;
-    } catch (const VeloxException& e) {
-      // what() of a VeloxException carries its context and stack trace.
-      error = e.message();
-    } catch (const std::exception& e) {
-      error = e.what();
     } catch (...) {
-      error = "unknown exception";
+      error = exceptionMessage(std::current_exception());
     }
     LOG(ERROR) << "Cannot tell a UCX exchange element that its endpoint "
                   "closed: "

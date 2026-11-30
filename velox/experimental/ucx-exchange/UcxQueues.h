@@ -141,14 +141,6 @@ class UcxDestinationQueue {
       std::shared_ptr<cudf::packed_columns> data,
       vector_size_t numRows);
 
-  /// @brief Enqueues the data to the front of the queue. This is needed when
-  /// a transfer fails.
-  /// @param data
-  /// @param numRows The logical row count of 'data'
-  void enqueueFront(
-      std::shared_ptr<cudf::packed_columns> data,
-      vector_size_t numRows);
-
   /// Removes the step at the front of the queue, a chunk or the end marker,
   /// and returns it. If the queue is empty, installs 'notify' until a step is
   /// queued and returns nullopt.
