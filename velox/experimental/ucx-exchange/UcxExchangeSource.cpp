@@ -640,6 +640,8 @@ void UcxExchangeSource::onHandshake(
             << toName(getState()) << ", ignoring";
     return;
   }
+  common::testutil::TestValue::adjust(
+      "facebook::velox::ucx_exchange::UcxExchangeSource::onHandshake", &status);
   if (status != UCS_OK) {
     end(ChannelOutcome::transportError(
         formatError("Failed to send handshake to", ucs_status_string(status))));
@@ -750,6 +752,9 @@ void UcxExchangeSource::onMetadata(
     // in onData() when creating the PackedTableWithStream.
     ptr->stream = stream;
     try {
+      common::testutil::TestValue::adjust(
+          "facebook::velox::ucx_exchange::UcxExchangeSource::allocateChunk",
+          this);
       ptr->dataBuf = std::make_unique<rmm::device_buffer>(
           ptr->metadata.dataSizeBytes,
           stream,
