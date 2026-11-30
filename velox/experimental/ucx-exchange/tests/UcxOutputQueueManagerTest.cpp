@@ -178,6 +178,19 @@ class UcxOutputQueueManagerTest : public testing::Test {
     queueManager_ = UcxOutputQueueManager::getInstanceRef();
   }
 
+  // The test executor may hold the last reference to a task whose output
+  // finished. The task must be destroyed before pool_, which its plan's
+  // vectors were allocated from.
+  void TearDown() override {
+    EXPECT_TRUE(waitForTestExecutor(std::chrono::seconds{3}));
+  }
+
+  // Waits until the posted finish of 'task' has run.
+  static bool waitForFinished(Task& task) {
+    return exec::test::TaskMonitor::waitForStateChange(
+        task, TaskState::kFinished, 3'000'000);
+  }
+
   std::shared_ptr<Task> initializeTask(
       const std::string& taskId,
       int numDestinations,
@@ -539,7 +552,7 @@ TEST_F(UcxOutputQueueManagerTest, basicPartitioned) {
   EXPECT_TRUE(queueManager_->isFinished(taskId));
 
   queueManager_->removeTask(taskId);
-  EXPECT_TRUE(task->isFinished());
+  EXPECT_TRUE(waitForFinished(*task));
 }
 
 TEST_F(UcxOutputQueueManagerTest, invalidReaderDestinations) {
@@ -674,7 +687,7 @@ TEST_F(UcxOutputQueueManagerTest, lateTaskCreation) {
 
   queueManager_->deleteResults(taskId, destination);
   queueManager_->removeTask(taskId);
-  EXPECT_TRUE(task->isFinished());
+  EXPECT_TRUE(waitForFinished(*task));
 }
 
 TEST_F(UcxOutputQueueManagerTest, pendingReadersBeforeInitialization) {
@@ -1123,7 +1136,7 @@ TEST_F(UcxOutputQueueManagerTest, initializeClaimsStalePendingQueue) {
   EXPECT_EQ(reader->destinationState(0), DestinationState::kReleased);
   noMoreData(taskId);
   EXPECT_TRUE(queueManager_->isFinished(taskId));
-  EXPECT_EQ(task->state(), TaskState::kFinished);
+  EXPECT_TRUE(waitForFinished(*task));
   queueManager_->removeTask(taskId);
 }
 
@@ -1960,7 +1973,7 @@ TEST_F(UcxOutputQueueManagerTest, closeOfUnknownTaskCreatesPendingQueue) {
   EXPECT_EQ(outputQueue->destinationState(0), DestinationState::kReleased);
   noMoreData(taskId);
   EXPECT_TRUE(queueManager_->isFinished(taskId));
-  EXPECT_EQ(task->state(), TaskState::kFinished);
+  EXPECT_TRUE(waitForFinished(*task));
   queueManager_->removeTask(taskId);
 }
 
@@ -2000,7 +2013,7 @@ TEST_F(UcxOutputQueueManagerTest, reusedTaskIdClaimsReleasedDestination) {
   EXPECT_EQ(queueManager_->stats(taskId)->bufferedPages, 0);
   noMoreData(taskId);
   EXPECT_TRUE(queueManager_->isFinished(taskId));
-  EXPECT_EQ(newTask->state(), TaskState::kFinished);
+  EXPECT_TRUE(waitForFinished(*newTask));
   queueManager_->removeTask(taskId);
   registry->clearCancelledTask(taskId);
 }
@@ -2048,7 +2061,7 @@ TEST_F(
       taskId, /*numDestinations=*/1, /*numDrivers=*/1, /*cleanup=*/false);
   noMoreData(taskId);
   EXPECT_TRUE(queueManager_->isFinished(taskId));
-  EXPECT_EQ(task->state(), TaskState::kFinished);
+  EXPECT_TRUE(waitForFinished(*task));
   queueManager_->removeTask(taskId);
 }
 
@@ -2261,6 +2274,53 @@ TEST_F(UcxOutputQueueManagerTest, failTaskSurvivesRejectingExecutor) {
   EXPECT_NO_THROW(queueManager_->failTask(taskId, "Injected version mismatch"));
   EXPECT_EQ(executor.numAdds(), 1);
   EXPECT_EQ(task->state(), TaskState::kRunning);
+  queueManager_->removeTask(taskId);
+}
+
+// A finished output posts Task::setAllOutputConsumed() to the producer task's
+// executor, so that the task's teardown, which it can run synchronously, does
+// not run on the thread that released the last destination, such as the
+// Communicator thread.
+TEST_F(UcxOutputQueueManagerTest, finishedOutputFinishesTaskOnExecutor) {
+  const std::string taskId = "finishTaskOnExecutor";
+  RecordingExecutor executor;
+  auto task = makeProducerTaskWithExecutor(taskId, pool_.get(), &executor);
+  queueManager_->removeTask(taskId);
+  queueManager_->initializeTask(
+      task, core::PartitionedOutputNode::Kind::kPartitioned, 1, 1);
+
+  noMoreData(taskId);
+  fetchEndMarker(taskId, 0);
+  EXPECT_TRUE(queueManager_->isFinished(taskId));
+
+  // The executor holds the post, so nothing ran on this thread.
+  EXPECT_EQ(executor.numAdds(), 1);
+  EXPECT_EQ(task->state(), TaskState::kRunning);
+  EXPECT_THAT(executor.runThreadIds(), testing::IsEmpty());
+
+  executor.openGate();
+  ASSERT_TRUE(waitForFinished(*task));
+  EXPECT_EQ(executor.numAdds(), 1);
+  const auto runThreadIds = executor.runThreadIds();
+  ASSERT_EQ(runThreadIds.size(), 1);
+  EXPECT_NE(runThreadIds[0], std::this_thread::get_id());
+  queueManager_->removeTask(taskId);
+}
+
+// An executor that rejects the post leaves the finish to the calling thread: a
+// finished task that is never told would hold up its query.
+TEST_F(UcxOutputQueueManagerTest, finishedOutputSurvivesRejectingExecutor) {
+  const std::string taskId = "finishTaskRejected";
+  RejectingExecutor executor;
+  auto task = makeProducerTaskWithExecutor(taskId, pool_.get(), &executor);
+  queueManager_->removeTask(taskId);
+  queueManager_->initializeTask(
+      task, core::PartitionedOutputNode::Kind::kPartitioned, 1, 1);
+
+  noMoreData(taskId);
+  EXPECT_NO_THROW(fetchEndMarker(taskId, 0));
+  EXPECT_EQ(executor.numAdds(), 1);
+  EXPECT_EQ(task->state(), TaskState::kFinished);
   queueManager_->removeTask(taskId);
 }
 
@@ -2762,11 +2822,12 @@ TEST_F(UcxOutputQueueManagerTest, unpublishedReadersDoNotAmplifyBackpressure) {
   fetchEndMarker(taskId, 0);
   EXPECT_EQ(endCount, 0);
   EXPECT_EQ(queueManager_->stats(taskId)->bufferedBytes, 0);
+  EXPECT_FALSE(queueManager_->isFinished(taskId));
   EXPECT_FALSE(task->isFinished());
   queueManager_->updateOutputBuffers(taskId, 1, true);
   EXPECT_EQ(endCount, 3);
   EXPECT_TRUE(queueManager_->isFinished(taskId));
-  EXPECT_TRUE(task->isFinished());
+  EXPECT_TRUE(waitForFinished(*task));
   queueManager_->removeTask(taskId);
   EXPECT_EQ(endCount, 3);
 }

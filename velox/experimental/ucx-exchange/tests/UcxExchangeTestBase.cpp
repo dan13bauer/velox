@@ -16,10 +16,14 @@
 #include "velox/experimental/ucx-exchange/tests/UcxExchangeTestBase.h"
 
 #include <fmt/format.h>
+#include <gtest/gtest.h>
+
+#include <chrono>
 
 #include "velox/common/memory/Memory.h"
 #include "velox/exec/Exchange.h"
 #include "velox/exec/tests/utils/Ports.h"
+#include "velox/experimental/ucx-exchange/tests/UcxTestHelpers.h"
 
 namespace facebook::velox::ucx_exchange {
 
@@ -87,6 +91,10 @@ void UcxExchangeTestBase::SetUp() {
   VLOG(0) << "creating pool";
   pool_ = facebook::velox::memory::memoryManager()->addLeafPool(
       "UcxTestMemoryPool");
+}
+
+void UcxExchangeTestBase::TearDown() {
+  EXPECT_TRUE(waitForTestExecutor(std::chrono::seconds{3}));
 }
 
 exec::Split UcxExchangeTestBase::remoteSplit(

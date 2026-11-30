@@ -107,6 +107,11 @@ class UcxExchangeTestBase : public testing::Test {
 
   void SetUp() override;
 
+  // Waits for the functions posted to the test executor, such as the finish of
+  // a producer task, whose posted function may hold the last reference to the
+  // task. Its plan's vectors come from 'pool_'.
+  void TearDown() override;
+
   // Returns a split that makes the UcxExchange fetch partition 'partitionId' of
   // task 'taskId' over this process's Communicator.
   exec::Split remoteSplit(std::string_view taskId, int partitionId);

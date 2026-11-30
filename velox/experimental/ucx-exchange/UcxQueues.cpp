@@ -181,6 +181,31 @@ bool hasEnded(DestinationState state) {
   return state == DestinationState::kEnded ||
       state == DestinationState::kReleased;
 }
+
+// Posts Task::setAllOutputConsumed() to the executor of the task's query, so
+// that the task's teardown, which it can run synchronously, does not run on the
+// thread that finished the output, such as the Communicator thread. The posted
+// function holds 'task'. Without an executor, or if the executor rejects the
+// post, finishes the task on this thread: a finished task that is never told
+// holds up its query until the coordinator's timeout.
+void finishTaskOnExecutor(std::shared_ptr<exec::Task> task) {
+  auto* executor = task->queryCtx()->executor();
+  if (executor == nullptr) {
+    LOG(WARNING) << "UCX producer task " << task->taskId()
+                 << " has no executor; finishing it on this thread";
+  } else {
+    try {
+      executor->add([task]() { task->setAllOutputConsumed(); });
+      return;
+    } catch (const std::exception& e) {
+      LOG(WARNING) << "Cannot post the finish of UCX producer task "
+                   << task->taskId()
+                   << " to its executor; finishing it on this thread: "
+                   << e.what();
+    }
+  }
+  task->setAllOutputConsumed();
+}
 } // namespace
 
 void UcxOutputQueue::Deferred::run() {
@@ -194,7 +219,7 @@ void UcxOutputQueue::Deferred::run() {
     promise.setValue();
   }
   if (finishedTask != nullptr) {
-    finishedTask->setAllOutputConsumed();
+    finishTaskOnExecutor(std::move(finishedTask));
   }
 }
 

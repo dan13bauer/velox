@@ -69,6 +69,10 @@ class UcxPartitionedOutputTest : public testing::Test {
       queueManager_->deleteResults(taskId_, destination);
     }
     queueManager_->removeTask(taskId_);
+    // The deletions finish the output, and the finish posted to the task's
+    // executor holds the task. The task must be destroyed before pool_, which
+    // its plan's vectors were allocated from.
+    EXPECT_TRUE(waitForTestExecutor(std::chrono::seconds{3}));
   }
 
   // Builds the key column, marking the rows in 'nullRows' invalid.

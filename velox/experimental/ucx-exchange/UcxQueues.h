@@ -470,7 +470,8 @@ class UcxOutputQueue : public std::enable_shared_from_this<UcxOutputQueue> {
     std::vector<std::function<void()>> onReleased;
     // Blocked producers to wake.
     std::vector<ContinuePromise> promises;
-    // Set if the output is finished, for Task::setAllOutputConsumed().
+    // Set if the output is finished, for Task::setAllOutputConsumed(), which
+    // run() posts to the task's executor.
     std::shared_ptr<exec::Task> finishedTask;
     // Chunks that no reader will fetch.
     std::vector<std::shared_ptr<cudf::packed_columns>> freedChunks;
