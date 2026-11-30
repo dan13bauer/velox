@@ -298,10 +298,9 @@ between those steps.
 - UCX and UCXX remain the transport.
 - The data path stays zero-copy, with no new copies or synchronization per
   chunk.
-- No thread blocks on a peer. One exception remains: with
-  `ucxx.error_handling` off, closing an endpoint flushes it on the
-  Communicator thread and can wait on an unresponsive peer without limit (see
-  Open questions).
+- No thread blocks on a peer. An endpoint is closed only after UCX reports its
+  error, which requires `ucxx.error_handling` on; with it off, an endpoint to
+  a failed peer stays open (see Open questions).
 
 The proposal inherits one limit of UCX. With `ucxx.error_handling` off, a
 failed peer is never reported, so a channel to that peer ends only when one of
@@ -380,17 +379,18 @@ Pending `UcxOutputQueue`:
 
 | Task state | Entered when | Left when |
 |---|---|---|
-| Pending | a server, or a close message, names a task the output queue manager has not seen | `initializeTask()` or `removeTask()`; its last waiting server closes while no destination is Released; or the sweep drops it, with no bound server, after the Pending timeout |
+| Pending | a server, or a close message, names a task the output queue manager has not seen | `initializeTask()` or `removeTask()`; its last waiting server closes while no destination is Released and no initialization failed; or the sweep drops it, with no bound server, after the Pending timeout |
 | Active | `initializeTask()` | `removeTask()` |
-| Removed | `removeTask()` | the sweep drops it once the producer's `Task` is destroyed and no server is bound, or the task ID is initialized again |
+| Removed | `removeTask()` | the sweep drops it once no server is bound and the producer's `Task` is destroyed; a task removed before `initializeTask()`, unless its initialization failed, gives it no `Task` to wait for; or the task ID is initialized again |
 
 The task's `UcxOutputQueue` stays the same object from Pending to Removed. A
 placeholder becomes the task's output queue at `initializeTask()`, as in the
 current design. Removal turns the same object into a Removed `UcxOutputQueue`:
 it frees the chunks and keeps only a `std::weak_ptr` to the producer's `Task`
 and the outcome. It must not hold a `std::shared_ptr`, or the `Task` would never
-be destroyed. For a task whose `initializeTask()` threw, the output queue
-manager keeps the `Task` from that call. A server whose handshake names a
+be destroyed. For a task whose `initializeTask()` threw, the Pending output
+queue keeps a `std::weak_ptr` to the `Task` from that call, and removal keeps
+it. A server whose handshake names a
 Removed task is bound to that `UcxOutputQueue` and sends the end message with
 the stored outcome. `updateOutputBuffers()` for a Removed task does nothing.
 
@@ -401,19 +401,26 @@ task ID and erases one as the table above says. A server that looks up a task
 during its removal therefore finds the same `UcxOutputQueue` and reads its
 decision; it cannot create a new placeholder in between.
 
-A Removed `UcxOutputQueue` lives long enough for the consumers that need it. A
+A Removed `UcxOutputQueue` lives as long as its `Task` only if the task's
+output was initialized, or its initialization failed and recorded the `Task`. A
 producer that succeeds cannot be removed before its consumers connect: the
-output queue calls `setAllOutputConsumed()` only when
+output queue posts `setAllOutputConsumed()` (see Rules) only when
 `isFinishedLocked()` holds: the output queue is Active, no destination waits
-unpublished, a broadcast has received `noMoreBuffers`, and every destination is
-Released. Only a failed or aborted producer is removed early, and a consumer
+unpublished, a broadcast has received `noMoreBuffers`, every destination is
+Released, and no send failure is recorded. A task whose send failed therefore
+fails and never finishes, even while its `setError()` waits on the executor.
+Only a failed or aborted producer is removed early, and a consumer
 that connects while its `Task` exists gets the producer's error. This relies on the worker
 keeping a finished `Task` until the coordinator has seen it end and aborted the
 query's consumers. Prestissimo keeps a terminated `Task` for
 `old-task-cleanup-ms`, 60 seconds by default (see Open questions for other
 workers). A consumer that connects after the `Task` is gone creates a Pending
 `UcxOutputQueue`, which the sweep drops once the consumer's abort has closed
-its server and the Pending timeout has passed.
+its server and the Pending timeout has passed. Velox calls `removeTask()`
+with only the task ID, for any terminated task with partitioned output, so
+any other task removed before `initializeTask()` leaves its Removed output
+queue no `Task`. The next sweep may drop it while the `Task` lives, and a
+consumer that connects after that waits for the coordinator's abort.
 
 A Pending `UcxOutputQueue` keeps a destination whose consumer closed as
 Released, with no reader and no chunks. One that no task claims needs a
@@ -437,10 +444,13 @@ new state is added. It runs once per producer task, never per chunk or per
 handshake, so it needs no rate limit. Under `QueueManager.lock`, with a
 lock-free state check first, it drops:
 
-- Removed output queues whose `Task` is gone and that have no bound server,
+- Removed output queues whose `Task` is gone, or never recorded, and that
+  have no bound server,
   together with the task's cancellation in the intra-node registry;
 - Pending output queues that have no bound server and were created more than
-  the Pending timeout ago, measured with `steady_clock`.
+  the Pending timeout ago, measured with `steady_clock`, except one whose
+  initialization failed while its `Task` lives: its removal ties the Removed
+  output queue to that `Task`.
 
 It never drops the output queue of the task being initialized, which claims a
 Pending output queue of any age. The Pending timeout is a constructor
@@ -475,7 +485,7 @@ end marker (`kEndMarkerTaken`), removal (`kRemoved`), deleting the results
 | Unpublished, Open | `removeTask()` with chunks left in any destination, in a broadcast's chunks kept for later destinations, or in flight on the intra-node path; or before every driver called `noMoreData()` | Ended | producer error, with the task's state and error message |
 | Open | `removeTask()` while the server's send of a chunk it already took is pending | Ended | the outcome of the rows above: removal does not destroy that chunk, so it does not count as left. The server finishes the send and then sends the end with that outcome; a send that fails sends no end |
 | Unpublished | `removeTask()` without a successful `initializeTask()` | Ended | error: the producer never initialized its output |
-| Unpublished, Open | `removeTask()` after a send failed, or a server failed, in another destination | Ended | error: the failure's message. The failed destination's chunks were freed, so counting the output left would find none |
+| Unpublished, Open | `removeTask()` after a send failed, or a server failed, in another destination | Ended | error: "Producer task failed to send its output", with the failure's message, also before every driver called `noMoreData()`. The failed destination's chunks were freed, so counting the output left would find none |
 | Open | `deleteResults()`, as the producer does when it runs out of GPU memory | Ended | error: the producer discarded its output; the results are deleted, and the server sends the error |
 | Unpublished | `deleteResults()` | Released | error: the producer discarded its output; the waiting reader gets the error |
 | Ended | `deleteResults()`, as the server does once the send of the end message completed | Released | none |
@@ -483,9 +493,10 @@ end marker (`kEndMarkerTaken`), removal (`kRemoved`), deleting the results
 | Open, Ended | the close message arrives, or the endpoint closes | Released | none for the consumer, which is gone or sees its endpoint close; the results are deleted, also after its server closed on its own side |
 | Unpublished | the close message, or a closed endpoint, in a Pending or Active task | Released | none; publishing it later keeps it Released, as #19064 and #19047 do |
 | none | the close message for a task the producer's worker does not know | Released | none; the output queue manager creates a Pending `UcxOutputQueue` with this destination Released |
-| Released | a handshake names the destination | Released | none; the server gets `kStop` and ends without sending |
+| Released | a handshake names the destination | Released | none if it was Released cleanly: the server gets `kStop` and ends without sending; otherwise, as after `deleteResults()` before publication, the server sends the end message with the stored error |
 | Unpublished, Open, Ended | the handshake response cannot be sent | Released | none for the consumer, which fails or gives up on its own |
 | Open, Ended | a send fails while the endpoint stays open | Released | error: the output queue fails the producer task with the send's error, so the coordinator aborts the query; the consumer, whose receive may never fail, is aborted with it |
+| Open | a chunk's metadata exceeds the limit of a metadata message, `kMaxMetaBufSize` (1 MiB) | Released | error, as for a failed send, before any send: "Failed to send to consumer over UCX, task T: Chunk metadata exceeds the limit of 1048576 bytes for a UCX exchange message: N bytes" |
 | Open, Ended | a server's `process()` throws on the Communicator thread | Released | error, as for a failed send: the output queue fails the producer task with the exception's message. The consumer is still there, so the failure is not taken for a consumer that is gone, which would let the task finish without the destination's rows |
 | Unpublished, Ended, Released | a late event: for Unpublished, a failed send or server reported before the destination is published, as by a server that fails while its output queue is Pending; the producer task is not failed, and the consumer waits until the coordinator aborts the query; for Ended, `removeTask()` after the server took the end marker; for Released, `removeTask()`, `deleteResults()`, the close message after the endpoint closed, a last send that fails because the destination was released while it was pending, or publishing after its consumer closed | unchanged | no change, the first decision stands |
 | Unpublished, Open, Ended, Released | an impossible pair: publishing an Open or Ended destination, which is published once; the server taking the end marker of an Unpublished destination, which no server reads, or of an Ended or Released one, whose queue is gone | unchanged | no change; a debug check (`VELOX_DCHECK`) names the pair |
@@ -493,9 +504,11 @@ end marker (`kEndMarkerTaken`), removal (`kRemoved`), deleting the results
 A late event happens in normal races and decides, frees and fails nothing. An
 impossible pair happens only through a bug. Its debug check throws a
 `VeloxRuntimeError` in Debug builds, which ends the operation that produced the
-event; in Release builds it compiles to nothing, and the state is kept. No
-check throws in Release, since the decisions run under `UcxOutputQueue.lock`
-and on the Communicator thread.
+event; in Release builds it compiles to nothing, and the state is kept. The
+tables have no other check, so no decision throws in Release under
+`UcxOutputQueue.lock` or on the Communicator thread; the code around them
+keeps Release checks of internal invariants only, such as the accounting of
+freed bytes.
 
 A chunk enqueued into a destination that is not Open is freed at once and not
 counted toward backpressure; a broadcast counts a chunk once per Open
@@ -523,8 +536,9 @@ runs out of GPU memory, the "discarded" error comes first and the later
 
 The server keeps its UCX progress: waiting for a chunk, sending, waiting for
 the send to complete. It reads its destination's state through the output
-queue it is bound to and reports three events: the close message arrived, its
-endpoint closed, and a send failed. As in #19701, the Communicator tells every
+queue it is bound to and reports three events to it: its endpoint closed
+(`onEndpointClosed()`), a send failed, and its `process()` threw
+(`onElementFailed()`); the close message bypasses it (see Protocol). As in #19701, the Communicator tells every
 server and source on a closed endpoint through `onEndpointClosed()`; in the
 current design, a closed endpoint only closes them.
 
@@ -551,7 +565,7 @@ source wins:
 | Open | the end message, with the producer's error | Ended | producer error; the consumer fails |
 | Registered | a handshake response of another protocol version | Ended | version error, which names both versions; the consumer fails |
 | Registered | no handshake response within `cudf.exchange_handshake_timeout_ms` | Ended | transport error: no response, the producer may run an older protocol version; the consumer fails, and the source sends its close |
-| Registered, Open | a failed connect, handshake or receive, an undecodable message, or a failed allocation | Ended | transport error; the consumer fails |
+| Registered, Open | a failed connect, handshake or receive, a response that rejects the handshake as malformed, an undecodable message, or a failed allocation | Ended | transport error; the consumer fails |
 | Registered, Open | the endpoint closes | Ended | transport error |
 | Registered, Open | the client closes | Released | none; its server is told with the close message |
 | Ended | the client closes | Released | none; the channel has ended, so no close message is sent |
@@ -587,7 +601,7 @@ close reaches the output queue either way (see Protocol). A Released
 destination never gets a consumer again.
 
 The handshake timeout, `cudf.exchange_handshake_timeout_ms`, is 30 s by
-default. A source that times out fails with an error such as "No handshake
+default and must be positive. A source that times out fails with an error such as "No handshake
 response from producer within 30000 ms, host H:P, task T/0: the producer may
 run an older UCX exchange protocol version". A close to a producer of version
 0, which never receives the version 1 handshake (see Protocol), stays
@@ -701,19 +715,23 @@ The design replaces the current wire format:
   yet. With a receive per server, a close that arrives after its server ended
   stays in UCX's queue of unexpected messages for the life of the UCX worker,
   and with `UCX_RNDV_THRESH=0` the consumer's send never completes either.
-- **No check that aborts the worker.** The `VELOX_CHECK`s of the metadata
-  message's magic number and the handshake's size go (see Root causes). A
-  message that cannot be decoded fails its channel with an error; a handshake
-  too short to name its channel is logged and dropped.
+- **No check that aborts the worker.** The `VELOX_CHECK` of the handshake's
+  size goes (see Root causes). The metadata message's magic number stays a
+  `VELOX_CHECK`, but the source catches its failure, so a message that cannot
+  be decoded fails its channel with an error. A handshake too short for the
+  8-byte prefix names no channel and is logged and dropped; one of the right
+  version but the wrong size is rejected at once (see the table below).
 
-A worker meets a peer of another version in three ways. In each, both workers
-keep serving other queries, and the query fails with a message:
+A worker meets a peer of another version in three ways, and a malformed
+handshake of its own version in a fourth. In each, both workers keep serving
+other queries, and the query fails with a message:
 
 | Producer's worker | Consumer's worker | What happens |
 |---|---|---|
 | version 0 | version 1 | The producer's worker drops the handshake. The source fails the consumer after the handshake timeout, with a message that the producer may run an older protocol version. |
-| version 1 | version 0 | The handshake arrives under the old active-message ID, whose handler only rejects. It creates no server, logs the mismatch, and fails the producer task if it is Active on this worker. It sends a 16-byte response on the current design's response tag; the current source's 8-byte receive fails with a truncation error, which fails the consumer. A test must confirm that UCXX reports the truncation to the receive's callback as a status. |
-| version N ≥ 1 | version M ≥ 1 | The Acceptor reads only the prefix. It creates no server, logs the mismatch, and sends a response on the channel-ID tag that rejects the handshake and names version N. It fails no producer task, since the rest of the handshake follows a layout it does not know. The source fails the consumer at once with both versions, so the query fails. |
+| version 1 | version 0 | The handshake arrives under the old active-message ID, whose handler only rejects. It creates no server, logs the mismatch, and fails the producer task if it is Active on this worker. It sends a 16-byte response on the current design's response tag; the current source's 8-byte receive fails with a truncation error, which fails the consumer. UCXX reports the truncation to the receive's callback as the status `UCS_ERR_MESSAGE_TRUNCATED` (`olderConsumerIsRejected`). |
+| version N ≥ 1 | version M ≥ 1 | The Acceptor reads only the prefix. It creates no server, logs the mismatch, and sends a response on the channel-ID tag with the status `kVersionMismatch` and version N. It fails no producer task, since the rest of the handshake follows a layout it does not know. The source fails the consumer at once with both versions, so the query fails. |
+| version 1 | version 1, with a handshake whose size is not 280 bytes | The Acceptor reads only the prefix. It creates no server, logs the handshake, and sends a response on the channel-ID tag with the status `kMalformedHandshake`, and fails no producer task. The source sends no close and fails the consumer at once with "Producer rejected the handshake as malformed, host H:P, task T/0: this worker sent a handshake of 280 bytes of protocol version 1". |
 
 ### Rules for both sides
 
@@ -726,32 +744,41 @@ keep serving other queries, and the query fails with a message:
   `Task::terminate()` sets the final state before it calls `removeTask()`.
   #19047 reads `Task::isRunning()` under the output queue's lock; that read
   moves before the lock.
-- `Task::setError()` never runs on the Communicator thread. It terminates the
-  task synchronously, closing drivers, freeing memory, which with some memory
-  resources waits for the whole device, and running completion listeners,
-  which would stall every exchange on the worker. It is posted to the task's
-  executor, `task->queryCtx()->executor()`, and the
-  posted function holds the task; Prestissimo always runs tasks in parallel
-  mode, which requires an executor. The output queue decides before the post,
-  and the producer's other destinations keep working until `setError()` runs.
-  The Acceptor's handler for version 0 posts its failure of the producer task
-  to the Communicator loop, to leave the UCX callback, and the loop posts
-  `setError()`.
-- No thread blocks on a peer, with the one exception named under
-  Requirements.
+- `Task::setError()` and `Task::setAllOutputConsumed()` terminate the task
+  synchronously, closing drivers, freeing memory, which with some memory
+  resources waits for the whole device, and running completion listeners. On
+  the Communicator thread, that would stall every exchange on the worker. Both
+  are posted to the task's executor, `task->queryCtx()->executor()`, after the
+  output queue's lock is released, and the posted function holds the task;
+  Prestissimo always runs tasks in parallel mode, which requires an executor.
+  The output queue decides before the post, and the producer's other
+  destinations keep working until `setError()` runs. If the executor rejects
+  the post of `setError()`, the task keeps running until the coordinator
+  aborts it, and its removal reports the recorded failure. With no executor,
+  or a rejected post, `setAllOutputConsumed()` runs inline on the thread that
+  released the last destination. The Acceptor's handler for version 0 posts
+  its failure of the producer task to the Communicator loop, to leave the UCX
+  callback, and the loop posts `setError()`.
+- No thread blocks on a peer (see Requirements).
 - `initializeTask()` for a Removed task ID is the only time a `UcxOutputQueue`
   is replaced, under `QueueManager.lock`. Servers that still hold the old one
   see it as Removed. Presto does not reuse task IDs, but the tests do.
-- Both queues treat chunks and tables as opaque handles, so the lifecycle does
-  not depend on the backend, which keeps the transport engine-agnostic, as
-  Velox's GPU acceleration guide describes it. Neither keeps memory accounting
+- The outcome tables see only states and events, so the lifecycle does not
+  depend on the backend, which keeps it engine-agnostic, as Velox's GPU
+  acceleration guide describes it. The queues hold the cuDF types,
+  `cudf::packed_columns` and `cudf::packed_table`, and read only their sizes,
+  for backpressure and statistics. Neither keeps memory accounting
   of its own: #18590 (open) charges the chunks that `UcxPartitionedOutput`
   queues to a per-query exchange pool, and a chunk releases its charge when it
   is freed. No state that outlives a channel, such as a Removed
   `UcxOutputQueue`, may hold a chunk.
 - Each table is one function from the current state and an event to the next
-  state and its outcome. Each row gets one test, run against the queue alone,
-  without UCX. One more test walks every pair of each table; for an impossible
+  state and its outcome. Each row has a test. Most run against the queue
+  alone, without UCX; the rows that need a server or the Acceptor, such as
+  removal during a pending send, a server whose `process()` throws, a
+  handshake response that cannot be sent and a Released destination meeting a
+  handshake, are tested over UCX or through a narrower unit, such as
+  `Acceptor::isResponseLost()`. One more test walks every pair of each table; for an impossible
   pair it expects, in Debug, the throw with its message (`VELOX_ASSERT_THROW`),
   and in Release, no change.
 
@@ -773,9 +800,9 @@ field.
 | `UcxExchangeServer` | UCX progress only; the end message; channel-ID tags | The producer side, Protocol | the clean end of a failed producer; **a failed send that leaves the producer `RUNNING`** |
 | `UcxExchangeQueue` | source states; frees late tables | The consumer side | **tables that hold GPU memory after a close or a failure** |
 | `UcxExchangeSource` | one `end(outcome)`, without the end-marker-delivered and registered flags; channel ID, version check, handshake timeout; immediate close | The consumer side, Protocol | the close and end races; a consumer that leaves silently; **a close during the handshake, which with #19701 never reaches its server** |
-| `UcxExchangeClient` | closed state as Released sources | The consumer side | a flag that must agree with the queue |
+| `UcxExchangeClient` | no closed flag: closing the exchange queue Releases its sources | The consumer side | a flag that must agree with the queue |
 | `Communicator` | one control-message receive; channel IDs; `onEndpointClosed()`, as in #19701 | Protocol, The producer side | **a close after its server ended**; **a tag hash two channels share** |
-| `Acceptor` | the new active-message ID, a reject-only old one; drops a too-short handshake; releases the destination when the response cannot be sent, since no close will come | Protocol | **a version mismatch that aborts the worker** |
+| `Acceptor` | the new active-message ID, a reject-only old one; drops a handshake too short for the prefix and rejects one of the wrong size; releases the destination when the response cannot be sent, since no close will come | Protocol | **a version mismatch that aborts the worker** |
 | `UcxExchangeProtocol` | the new messages and tags; decoding that returns an error | Protocol | a corrupt message that aborts the worker |
 | `EndpointRef` | passes UCX's reason for the close to its servers and sources, as #19701 does | here | a consumer error that hides its cause |
 
@@ -814,9 +841,9 @@ place. A prototype that runs these tests belongs in the detailed plan.
 
 ### The PRs' tests
 
-All tests of #19064, #19047 and #19701 are retained and adapted, and every
-lifecycle test among them covers a row of the outcome tables. Most need only
-the new message format or reader interface. These change their expected
+All tests of #19064, #19047 and #19701 but one are retained and adapted, and
+every lifecycle test among them covers a row of the outcome tables. Most need
+only the new message format or reader interface. These change their expected
 outcome on purpose:
 
 - a producer removed with output left, or before all its drivers finished,
@@ -827,7 +854,11 @@ outcome on purpose:
 - a consumer that closes before its producer initialized keeps the release,
   as #19047 does, instead of dropping the placeholder as #19701 does;
 - #19701's test of the `acceptsClose` flag is replaced by tests of the three
-  version cases.
+  version cases;
+- #19701's `removeTaskBetweenIntraNodePollAndAcknowledgeKeepsCleanEndMarker`,
+  a clean end for a removal between a source's intra-node read and the
+  server's acknowledgment, is dropped: the design decides a producer error
+  there (see The producer side).
 
 ### Measures
 
@@ -837,9 +868,9 @@ Measured on #19701's branch, which carries its producer side and most of
 | Measure | With #19701 | Design |
 |---|---|---|
 | maps in the output queue manager | three keyed by task ID (`queues_.byTaskId`, `removedTasks_`, `failedInitializations_`) and one keyed by queue (`numArrivingReaders`); two in the current design | one map from task ID to `UcxOutputQueue` |
-| locks one `removeTask()` takes | five, one after another: the registry's freeze, `failedInitializations_`, the output queue twice, `queues_` and `removedTasks_` | one for the decision, `UcxOutputQueue.lock` |
+| locks one `removeTask()` takes | five, one after another: the registry's freeze, `failedInitializations_`, the output queue twice, `queues_` and `removedTasks_` | four, one after another: `QueueManager.lock`, `UcxOutputQueue.lock` twice and the registry's; only `UcxOutputQueue.lock` decides |
 | paths that end a consumer's source | four: delivering the end marker, failing the source, closing it, and handling a closed endpoint | one: `end(outcome)` |
-| flags and counters that decide a consumer's end | eleven in three objects: six in the source, four in the exchange queue, one in the client | one state per source in `UcxExchangeQueue`, plus whether more sources can come |
+| flags and counters that decide a consumer's end | eleven in three objects: six in the source, four in the exchange queue, one in the client | one state per source, plus three fields, in `UcxExchangeQueue` (more sources can come, closed, first failed source); the source's closed flag decides only whether it sends the close |
 
 ## Comparison with the HTTP exchange
 
@@ -953,7 +984,7 @@ races found in them.
 
 1. One PR implements the design from the current design and replaces #19047
    and #19701. It carries their tests, with the changes listed above, and adds
-   one test per row of the outcome tables, one for each of the four close
+   a test for each row of the outcome tables, one for each of the four close
    races, and one for each of the three version cases. Inside the PR, the
    protocol, the producer side and the consumer side can be separate commits;
    the two sides are independent of each other.
@@ -978,7 +1009,9 @@ upgrade, the queries that span the two versions fail (see Protocol).
   source posts the data receive, so the consumer's driver could reserve the
   buffer there. How would that work with backpressure?
 - How long do workers other than Prestissimo keep a finished `Task`? A
-  Removed `UcxOutputQueue` lives exactly that long. A worker that drops a failed `Task`
+  Removed `UcxOutputQueue` of a task whose output was initialized lives
+  exactly that long; one removed before `initializeTask()` may go at the next
+  sweep (see The producer side). A worker that drops a failed `Task`
   before the coordinator has aborted its consumers leaves late consumers
   waiting until the abort.
 - When a consumer fails with the producer's error from the end
@@ -987,8 +1020,8 @@ upgrade, the queries that span the two versions fail (see Protocol).
 - How should a per-channel timeout be defined when `ucxx.error_handling` is
   off? Review agreed that it should be based on protocol progress, not on the
   absence of data while a healthy channel is backpressured. It is follow-up
-  work, together with an endpoint close that does not block the Communicator
-  thread on an unresponsive peer.
+  work, together with closing the endpoints to failed peers, which stay open
+  with error handling off.
 
 Resolved in review:
 - A consumer that connects after both its producer's `Task` and its Removed

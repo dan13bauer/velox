@@ -157,10 +157,9 @@ races came from those gaps.
 - UCX and UCXX remain the transport.
 - The data path stays zero-copy, with no new copies or synchronization per
   chunk.
-- No thread blocks on a peer. The one exception: with `ucxx.error_handling`
-  off, closing an endpoint flushes it on the Communicator thread and can wait
-  on an unresponsive peer without limit. A close that does not block is
-  follow-up work, together with a per-channel timeout.
+- No thread blocks on a peer. With `ucxx.error_handling` off, an endpoint to
+  a failed peer stays open; closing it is follow-up work, together with a
+  per-channel timeout.
 
 The proposal inherits one limit of UCX. With `ucxx.error_handling` off, a
 failed peer is never reported, so a channel to that peer ends only when one of
@@ -207,22 +206,27 @@ initialized), Active or Removed. It replaces the current design's `queues_`
 and `removedTasks_`, whose late readers get a clean end, and the
 `failedInitializations_` that #19701 would add. The task's
 output queue stays the same object from Pending to Removed: removal frees its
-chunks and keeps only a `std::weak_ptr` to the `Task` and its outcome. The
-manager's lock only adds and erases output queues. Each destination is
-Unpublished, Open, Ended(outcome) or Released.
+chunks and keeps only a `std::weak_ptr` to the `Task` and its outcome. A
+Removed output queue thus lives as long as its `Task` only if the task's
+output was initialized, or its initialization failed and recorded the `Task`.
+Any other task removed before `initializeTask()` gives it no `Task`, so the
+next sweep may drop it, and a consumer that connects after that waits for the
+coordinator's abort. The manager's lock only adds and erases output queues.
+Each destination is Unpublished, Open, Ended(outcome) or Released.
 
 A close for a task the producer's worker does not know creates a Pending
 output queue with that destination Released; a server whose handshake names a
-Released destination gets `kStop` and ends without sending. A new task with
-the same ID claims that output queue, unless another task's sweep dropped it
+destination Released this way gets `kStop` and ends without sending. A new
+task with the same ID claims that output queue, unless another task's sweep dropped it
 after the timeout, so its destination starts Released; Presto does not reuse
 task IDs.
 A Pending output queue that no task claims needs a timeout: in Prestissimo, a
 DELETE that arrives before the CREATE means that `initializeTask()` and
 `removeTask()` are never called for the task. One sweep, in `initializeTask()`
 only, drops the output queues with no bound server that are Removed with
-their `Task` gone, or Pending for more than 60 seconds, but never the output
-queue of the task being initialized. The timeout is a constructor parameter
+their `Task` gone or never recorded, or Pending for more than 60 seconds,
+but never the output queue of the task being initialized, nor a Pending one whose initialization
+failed while its `Task` lives. The timeout is a constructor parameter
 of `UcxOutputQueueManager`.
 
 The producer's outcome table gives, for every pair of state and event, the
@@ -255,7 +259,8 @@ its lock, and never reads the registry; the count can only turn a clean end
 into an error.
 
 The server keeps its UCX progress and reports three events to the output
-queue: the close message, endpoint closure, and a failed send or server.
+queue: endpoint closure, a failed send, and its own failure. The Communicator
+hands the close message to the output queue directly.
 
 ### The consumer side
 
@@ -279,7 +284,8 @@ happens only during a rolling upgrade, whose spanning queries fail anyway. A
 source that closes while it waits for the response cancels that receive, so
 the producer's response stays unmatched in UCX; this is accepted.
 
-The consumer has finished when every source has Ended or been Released, and
+The consumer has finished when no more sources can come and every source has
+Ended or been Released, and
 fails when any source ends with an error. Once it has failed or closed, the
 exchange queue frees any table that still arrives. A close and an end that
 race are settled by the source's state: only one is counted.
@@ -309,7 +315,9 @@ race are settled by the source's state: only one is counted.
   offset 0 and the channel ID at offset 4 of the handshake, and the 16-byte
   response on the channel-ID tag with the version at offset 8. Two versions
   from 1 on reject each other at once from the prefix, naming both, and fail
-  no producer task.
+  no producer task. A handshake of the right version but the wrong size is
+  rejected the same way, with the status `kMalformedHandshake`, and its
+  source fails with "Producer rejected the handshake as malformed".
 - **Tags unique per consumer worker.** UCX matches tagged receives per UCX
   worker, so the consumer's Communicator gives each source a 32-bit channel ID
   unique among its live sources, from a counter that skips the IDs in use.
@@ -328,7 +336,7 @@ race are settled by the source's state: only one is counted.
   type, is logged and dropped; UCXX reports no received length to check
   against.
 - **No check that aborts the worker.** A message that cannot be decoded fails
-  its channel, instead of failing a `VELOX_CHECK` inside a UCX callback.
+  its channel: no failed `VELOX_CHECK` escapes a UCX callback.
 
 ### Rules for both sides
 
@@ -336,11 +344,12 @@ race are settled by the source's state: only one is counted.
   lock is released.
 - No `Task` method runs, and no `Task` lock is taken, while the output queue's
   lock is held: removal reads the task's final state and error first.
-- `Task::setError()` never runs on the Communicator thread, whose teardown
-  work would stall every exchange on the worker. It is posted to the task's
-  executor, `task->queryCtx()->executor()`.
-- The output queue and the exchange queue treat chunks and tables as opaque,
-  keep no memory accounting of their own (#18590 charges chunks to Velox's
+- `Task::setError()` and `Task::setAllOutputConsumed()` are posted to the
+  task's executor, `task->queryCtx()->executor()`, since their teardown work
+  on the Communicator thread would stall every exchange on the worker. Only
+  without an executor, or if the post is rejected, does the finish run inline.
+- The outcome tables do not depend on the backend; the queues read only the
+  sizes of chunks and tables, keep no memory accounting of their own (#18590 charges chunks to Velox's
   memory pools), and free chunks when a channel is released or fails. No state
   that outlives a channel holds a chunk.
 - Each table is one function from state and event to the next state and
@@ -354,7 +363,7 @@ race are settled by the source's state: only one is counted.
 | `UcxOutputQueue` | destination states; removal in one step | the races of removal in steps |
 | `UcxExchangeServer` | UCX progress only; the end message | a failed producer's clean end; a producer left `RUNNING` after a failed send |
 | `UcxExchangeQueue` | source states; frees late tables | tables that hold GPU memory after a close or failure |
-| `UcxExchangeSource`, `UcxExchangeClient` | one `end(outcome)`; the close sent at once; closed state as Released sources | the close and end races; a consumer that leaves silently |
+| `UcxExchangeSource`, `UcxExchangeClient` | one `end(outcome)`; the close sent at once; no closed flag in the client | the close and end races; a consumer that leaves silently |
 | `Communicator` | one control-message receive; channel IDs | a close lost after its server ended; shared tag hashes |
 | `Acceptor` | version check; reject-only old handler | a version mismatch that aborts the worker |
 | `UcxExchangeProtocol` | the versioned handshake, end and control messages | a bad message that aborts the worker |
@@ -369,11 +378,14 @@ expected outcome on purpose:
 - #19047's endpoint closed during the last send follows the design's rule;
 - #19701's two placeholder tests keep the release, as #19047 does;
 - #19701's `olderServerGetsNoCloseMessage` becomes tests of the three version
-  cases.
+  cases;
+- #19701's clean end for a removal between an intra-node read and its
+  acknowledgment becomes the producer's error, and its test is dropped.
 
 New tests cover the sweep and malformed control messages. With #19701, one
-removal takes five locks one after another, and four paths and eleven flags
-decide a consumer's end; in the design, each is one decision under one lock.
+removal takes five locks one after another; in the design it takes four, and
+only the output queue's lock decides. Four paths and eleven flags decide a
+consumer's end; in the design, one state per source does.
 
 ## Comparison with the HTTP exchange
 
