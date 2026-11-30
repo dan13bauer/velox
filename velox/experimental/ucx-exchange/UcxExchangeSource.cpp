@@ -364,17 +364,18 @@ void UcxExchangeSource::cleanUp() {
             << " In UcxExchangeSource::cleanUp state == " << value;
   }
 
-  // Cancel any outstanding request. With weak_ptr callbacks, the callback
-  // will safely no-op if we're destroyed before it completes.
-  for (const auto& request : {handshakeRequest_, request_}) {
-    if (request && !request->isCompleted()) {
-      request->cancel();
-    }
+  // Cancel the outstanding receive. With weak_ptr callbacks, the callback
+  // will safely no-op if we're destroyed before it completes. The handshake
+  // send is not cancelled: UCP cannot cancel a send, and UCXX would report the
+  // cancelled send complete while UCP still holds it, as when it waits for the
+  // connection, and sends its header and data once the connection is up.
+  if (request_ && !request_->isCompleted()) {
+    request_->cancel();
   }
 
-  // Move all requests to the Communicator's deferred list so the GPU
-  // buffers they reference (via their arg shared_ptr) stay alive until
-  // UCX has fully processed any in-flight operations.
+  // Move all requests to the Communicator's deferred list so the buffers they
+  // reference (via their arg shared_ptr) stay alive until UCX completed them,
+  // the handshake send once it was sent or its endpoint failed or closed.
   if (communicator_) {
     if (handshakeRequest_) {
       communicator_->deferRequestCleanup(std::move(handshakeRequest_));
@@ -667,7 +668,7 @@ void UcxExchangeSource::getMetadata() {
           << " using tag: " << std::hex << metadataTag << std::dec;
 
   communicator_->deferRequestCleanup(std::move(request_));
-  request_ =
+  auto request =
       endpointRef_->endpoint_
           ->tagRecvBuilder(
               reinterpret_cast<void*>(metadataReq->data()),
@@ -677,6 +678,14 @@ void UcxExchangeSource::getMetadata() {
           .callbackFunction(completionCallback(&UcxExchangeSource::onMetadata))
           .callbackData(metadataReq)
           .build();
+  // UCX completes the receive inside build() if the metadata arrived already.
+  // onMetadata() then ran there and may have posted the data receive into
+  // 'request_', which cleanUp() must find to cancel it.
+  if (getState() == ReceiverState::WaitingForMetadata) {
+    request_ = std::move(request);
+  } else {
+    communicator_->deferRequestCleanup(std::move(request));
+  }
 }
 
 void UcxExchangeSource::onMetadata(

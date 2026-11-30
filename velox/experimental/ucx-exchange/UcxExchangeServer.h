@@ -169,7 +169,7 @@ class UcxExchangeServer
 
   // Set when the destination was Released, by a kStop step or the output
   // queue's onReleased callback, either of which may run on any thread.
-  // process() then cancels the outstanding requests and stops.
+  // process() then stops; close() leaves the sends in flight to complete.
   std::atomic<bool> released_{false};
 
   // The current sends: the metadata or end message, and the chunk's data. A

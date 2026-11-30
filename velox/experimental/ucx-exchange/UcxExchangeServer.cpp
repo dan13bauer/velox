@@ -277,18 +277,13 @@ void UcxExchangeServer::close() {
   VLOG(3) << "@" << partitionKey_.taskId
           << " Close UcxExchangeServer to remote " << partitionKey_.toString();
 
-  // Cancel any outstanding requests. With weak_ptr callbacks, the callbacks
-  // will safely no-op if we're destroyed before they complete.
-  if (metaRequest_ && !metaRequest_->isCompleted()) {
-    metaRequest_->cancel();
-  }
-  if (dataRequest_ && !dataRequest_->isCompleted()) {
-    dataRequest_->cancel();
-  }
-
-  // Move all requests to the Communicator's deferred list so the GPU
-  // buffers they reference (via their arg shared_ptr) stay alive until
-  // UCX has fully processed any in-flight operations.
+  // The sends are not cancelled: UCP cannot cancel a send. Each completes when
+  // the consumer received it, or when the endpoint fails or closes, and its
+  // weak_ptr callback does nothing once the server is gone. The Communicator's
+  // deferred list keeps the buffers they reference (via their arg shared_ptr)
+  // until then. A rendezvous data send whose consumer left without posting the
+  // receive so keeps its GPU buffer until the endpoint, which other channels
+  // between the two workers share, fails or closes.
   if (communicator_) {
     if (metaRequest_) {
       communicator_->deferRequestCleanup(std::move(metaRequest_));
