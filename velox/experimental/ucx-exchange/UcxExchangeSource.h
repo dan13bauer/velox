@@ -103,9 +103,10 @@ class UcxExchangeSource
   /// rows it needs. UcxExchangeClient calls it only for a source whose server
   /// the exchange queue says to tell. Marks the source closed and requeues it;
   /// on the Communicator thread, process() then sends the close message at
-  /// once, also during the handshake, unless the source ended, and cleans up.
-  /// A source that has not connected yet connects to send only the close
-  /// message. Safe to call from any thread.
+  /// once, also during the handshake, and cleans up. A source that ended after
+  /// the exchange queue decided sends it too, also when it cleaned up before
+  /// this call. A source that has not connected yet connects to send only the
+  /// close message. Safe to call from any thread.
   void close();
 
   /// Ends the source with a transport error that names the endpoint's close
@@ -263,9 +264,8 @@ class UcxExchangeSource
   // Removes the state associated with the source, called by the state-machine.
   void cleanUp();
 
-  // Runs process() for a closed source. Sends the close message unless the
-  // source ended, and cleans up; a source in Created connects first and sends
-  // no handshake.
+  // Runs process() for a closed source. Sends the close message, and cleans
+  // up; a source in Created connects first and sends no handshake.
   void processClosed();
 
   // Returns the completion callback of a request, which runs 'handler' on this
@@ -281,8 +281,14 @@ class UcxExchangeSource
 
   // Sends the close message to the server. Does not wait for the send to
   // complete; the Communicator keeps the request, and with it the message,
-  // until it completes.
+  // until it completes. Sends nothing after cleanUp(), which drops the
+  // endpoint.
   void sendClose();
+
+  // Sends the close message if the exchange queue says that this source must
+  // tell its server, as for a source that ended after the consumer closed.
+  // Called in Done before cleanUp(), so that the message goes at most once.
+  void sendCloseIfOwed();
 
   // Reports the end of the source to the exchange queue, which keeps the first
   // end it is told, and moves to Done. Every end of the source goes through

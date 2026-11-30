@@ -223,6 +223,9 @@ void UcxExchangeSource::process() {
       waitForIntraNodeData();
       break;
     case ReceiverState::Done:
+      // The source may have ended after the consumer closed, and before
+      // close() reached it.
+      sendCloseIfOwed();
       // We need to call clean-up in this thread to remove any state
       cleanUp();
       break;
@@ -263,6 +266,9 @@ void UcxExchangeSource::processClosed() {
       cleanUp();
       return;
     case ReceiverState::Done:
+      // The source ended after the exchange queue decided that it tells the
+      // server, as when a receive failed in between.
+      sendCloseIfOwed();
       cleanUp();
       return;
   }
@@ -340,6 +346,12 @@ void UcxExchangeSource::sendClose() {
     // endpoint closes.
     LOG(WARNING) << toString()
                  << " cannot send the close message: " << e.what();
+  }
+}
+
+void UcxExchangeSource::sendCloseIfOwed() {
+  if (queue_->mustTellServer(sourceId_)) {
+    sendClose();
   }
 }
 

@@ -806,6 +806,12 @@ TEST(UcxExchangeQueueTest, closeTellsServersOfSourcesNotEnded) {
   }
   // Every entry is Released already.
   EXPECT_THAT(queue.close(), testing::IsEmpty());
+
+  // A source that fails after close() decided still tells its server.
+  queue.end(open, ChannelOutcome::transportError("Injected receive failure"));
+  EXPECT_TRUE(queue.mustTellServer(registered));
+  EXPECT_TRUE(queue.mustTellServer(open));
+  EXPECT_FALSE(queue.mustTellServer(ended));
 }
 
 TEST(UcxExchangeQueueTest, tableAfterCloseIsFreed) {
@@ -956,6 +962,8 @@ TEST(UcxExchangeQueueTest, sourceAddedAfterCloseIsReleased) {
     lateSource = queue.addReleasedSourceLocked();
   }
   EXPECT_EQ(queue.sourceState(lateSource), SourceState::kReleased);
+  EXPECT_TRUE(queue.mustTellServer(lateSource));
+  EXPECT_FALSE(queue.mustTellServer(source));
   atEnd = false;
   EXPECT_EQ(dequeue(queue, atEnd), nullptr);
   EXPECT_TRUE(atEnd);
@@ -3565,6 +3573,81 @@ TEST_F(UcxExchangeFocusedTest, consumerCloseReleasesProducer) {
   queueManager()->noMoreData(taskId);
   EXPECT_TRUE(waitForOutputFinished(taskId));
   EXPECT_NE(task->state(), TaskState::kFailed);
+}
+
+// A source that fails after its exchange queue decided to tell its producer's
+// server that the consumer is gone, and before UcxExchangeClient::close()
+// closes it, must still send the close message. Otherwise the producer's
+// destination stays Open, and the producer task keeps its output until the
+// query ends. The source may clean up after its failure before or after
+// close() reaches it.
+DEBUG_ONLY_TEST_F(
+    UcxExchangeFocusedTest,
+    sourceFailureDuringCloseStillReleasesProducer) {
+  using common::testutil::TestValue;
+  const bool testValuesEnabled = TestValue::enabled();
+  TestValue::enable();
+  SCOPE_EXIT {
+    if (!testValuesEnabled) {
+      TestValue::disable();
+    }
+  };
+  const auto taskPrefix = getUniqueTaskPrefix();
+  for (const bool cleanUpFirst : {false, true}) {
+    SCOPED_TRACE(cleanUpFirst ? "cleaned up before close" : "closed first");
+    const auto taskId = taskPrefix +
+        (cleanUpFirst ? "cleanedUpFailedSource" : "closedFailedSource");
+    auto task = makeProducerTask(taskId, pool_.get());
+    queueManager()->initializeTask(
+        task,
+        core::PartitionedOutputNode::Kind::kPartitioned,
+        /*numDestinations=*/1,
+        /*numDrivers=*/1);
+    SCOPE_EXIT {
+      queueManager()->removeTask(taskId);
+    };
+    // One chunk, and no noMoreData(): the producer is still running.
+    queueManager()->enqueue(taskId, 0, makePackedColumns(100), /*numRows=*/100);
+
+    auto client = std::make_shared<UcxExchangeClient>(
+        taskId + "Consumer", /*destination=*/0, /*numberOfConsumers=*/1);
+    client->addRemoteTaskId(remoteTaskUrl(taskId));
+    client->noMoreRemoteTasks();
+    auto table = nextTable(*client);
+    ASSERT_NE(table, nullptr);
+    EXPECT_EQ(table->numRows, 100);
+    table.reset();
+
+    std::atomic<bool> injected{false};
+    SCOPED_TESTVALUE_SET(
+        "facebook::velox::ucx_exchange::UcxExchangeClient::close",
+        std::function<void(UcxExchangeSource*)>([&](UcxExchangeSource* source) {
+          injected = true;
+          // Fails the source as a failed receive does.
+          EXPECT_TRUE(runOnCommunicator([source, cleanUpFirst] {
+            source->onElementFailed("Injected receive failure");
+            if (!cleanUpFirst) {
+              source->close();
+            }
+          }));
+          if (cleanUpFirst) {
+            // The failed source cleans up in the loop iteration that
+            // runs this action's, before close().
+            EXPECT_TRUE(runOnCommunicator([] {}));
+          }
+        }));
+    client->close();
+    EXPECT_TRUE(injected.load());
+
+    EXPECT_TRUE(waitUntil(
+        [&]() {
+          return destinationState(taskId) == DestinationState::kReleased;
+        },
+        std::chrono::milliseconds(3'000)));
+    queueManager()->noMoreData(taskId);
+    EXPECT_TRUE(waitForOutputFinished(taskId));
+    EXPECT_NE(task->state(), TaskState::kFailed);
+  }
 }
 
 // A chunk whose cuDF metadata does not fit in a metadata message, as for a
