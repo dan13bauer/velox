@@ -47,7 +47,8 @@ namespace facebook::velox::ucx_exchange {
 // - Bits 31..24 (1 byte): Operation type (metadata, data, handshake response,
 //   or close).
 // - Bits 23..0  (3 bytes): Sequence number of the chunk exchanged between 2
-//   tasks.
+//   tasks. A channel of more than 2^24 chunks wraps it, and the producer side
+//   and the consumer side wrap it the same way.
 
 // Definition of the operations.
 constexpr uint64_t METADATA_TAG = 0x02000000;
@@ -58,6 +59,9 @@ constexpr uint64_t CLOSE_TAG = 0x05000000;
 /// The bits of a tag that hold the operation.
 inline constexpr uint64_t kOperationTagMask{0x00000000FF000000};
 
+/// The bits of a tag that hold the sequence number of a chunk.
+inline constexpr uint64_t kSequenceNumberMask{0xFF'FFFF};
+
 /// The version of the wire protocol in this file. Peers of different versions
 /// do not exchange data.
 inline constexpr uint32_t kProtocolVersion{1};
@@ -66,15 +70,19 @@ inline constexpr uint32_t kProtocolVersion{1};
 uint32_t fnv1a_32(std::string_view s);
 
 // Gets the tag used for metadata communication on channel 'channelId'.
-// Note: channelId and sequenceNumber are implicitly converted to 64 bits.
+// Note: channelId and sequenceNumber are implicitly converted to 64 bits. The
+// sequence number is cut to its 24 bits, so that it cannot reach the operation
+// field.
 inline uint64_t getMetadataTag(uint64_t channelId, uint64_t sequenceNumber) {
-  return (channelId << 32) | METADATA_TAG | sequenceNumber;
+  return (channelId << 32) | METADATA_TAG |
+      (sequenceNumber & kSequenceNumberMask);
 }
 
 // Gets the tag used for data communication on channel 'channelId'.
-// Note: channelId and sequenceNumber are implicitly converted to 64 bits.
+// Note: channelId and sequenceNumber are implicitly converted to 64 bits. The
+// sequence number is cut to its 24 bits, as in getMetadataTag().
 inline uint64_t getDataTag(uint64_t channelId, uint64_t sequenceNumber) {
-  return (channelId << 32) | DATA_TAG | sequenceNumber;
+  return (channelId << 32) | DATA_TAG | (sequenceNumber & kSequenceNumberMask);
 }
 
 // Gets the tag used for the handshake response on channel 'channelId'.

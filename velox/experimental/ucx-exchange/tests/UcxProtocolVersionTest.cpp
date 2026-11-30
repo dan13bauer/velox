@@ -235,8 +235,9 @@ TEST_F(UcxProtocolVersionTest, silentProducerTimesOut) {
       drainError(*client),
       fmt::format(
           "No handshake response from producer within 200 ms, host "
-          "127.0.0.1:{}, task {}/0: the producer may run an older UCX "
-          "exchange protocol version",
+          "127.0.0.1:{}, task {}/0: the producer may be unreachable, may "
+          "have dropped the handshake, or may run an older UCX exchange "
+          "protocol version",
           port,
           taskId));
   const auto [status, bytes] = peer->receiveTag(

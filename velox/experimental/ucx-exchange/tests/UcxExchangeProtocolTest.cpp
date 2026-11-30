@@ -138,6 +138,23 @@ TEST(UcxExchangeProtocolTest, closeTagUsesTheCloseOperation) {
   EXPECT_NE(tag, getDataTag(taskHash, 0));
 }
 
+TEST(UcxExchangeProtocolTest, tagsKeepTheSequenceNumberInItsField) {
+  const uint32_t channelId = 7;
+  // A sequence number above 24 bits must not reach the operation or channel
+  // fields.
+  const uint64_t wrapped = (1u << 24) + 5;
+  EXPECT_EQ(getMetadataTag(channelId, wrapped), getMetadataTag(channelId, 5));
+  EXPECT_EQ(getDataTag(channelId, wrapped), getDataTag(channelId, 5));
+  EXPECT_NE(
+      getMetadataTag(channelId, wrapped), getHandshakeResponseTag(channelId));
+  EXPECT_NE(getDataTag(channelId, wrapped), getHandshakeResponseTag(channelId));
+  // The largest sequence number keeps its operation and channel.
+  const uint64_t last = kSequenceNumberMask;
+  EXPECT_EQ(getMetadataTag(channelId, last) & kOperationTagMask, METADATA_TAG);
+  EXPECT_EQ(getDataTag(channelId, last) & kOperationTagMask, DATA_TAG);
+  EXPECT_EQ(getDataTag(channelId, last) >> 32, channelId);
+}
+
 TEST(UcxExchangeProtocolTest, channelTagsCarryTheChannelId) {
   const uint32_t channelId = 0xFEDCBA98;
   EXPECT_EQ(
@@ -419,6 +436,20 @@ TEST(UcxExchangeProtocolTest, controlLengthMismatchIsRejected) {
   ASSERT_TRUE(std::holds_alternative<std::string>(decoded));
   EXPECT_NE(std::get<std::string>(decoded).find("length"), std::string::npos)
       << std::get<std::string>(decoded);
+}
+
+TEST(UcxExchangeProtocolTest, closeForDestinationOutOfRangeIsRejected) {
+  const auto bytes = encodeCloseMessage({"task.1.0.0.0", 0x8000'0000});
+  const auto decoded = decodeControlMessage(bytes.data(), bytes.size());
+  ASSERT_TRUE(std::holds_alternative<std::string>(decoded));
+  EXPECT_NE(
+      std::get<std::string>(decoded).find("destination"), std::string::npos)
+      << std::get<std::string>(decoded);
+  // The largest destination that a partition number can hold still decodes.
+  const auto last = encodeCloseMessage({"task.1.0.0.0", 0x7FFF'FFFF});
+  EXPECT_TRUE(
+      std::holds_alternative<PartitionKey>(
+          decodeControlMessage(last.data(), last.size())));
 }
 
 TEST(UcxExchangeProtocolTest, shortControlMessageIsRejected) {

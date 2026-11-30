@@ -101,7 +101,7 @@ void UcxExchangeQueue::end(SourceId id, ChannelOutcome outcome) {
     if (!entry.outcome->isClean()) {
       decidedError = entry.outcome->error;
     }
-    if (!entry.outcome->isClean() && !failedSource_.has_value() && !closed_) {
+    if (!entry.outcome->isClean() && !failedSource_.has_value()) {
       failedSource_ = id;
       // A failed consumer reads nothing more.
       tables = takeTablesLocked();

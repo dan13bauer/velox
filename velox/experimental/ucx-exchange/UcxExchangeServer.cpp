@@ -274,6 +274,9 @@ void UcxExchangeServer::close() {
           expected, desired, std::memory_order_acq_rel)) {
     return; // already closed.
   }
+  // The unregister below may drop the last reference. Hold one to the end, so
+  // that the object is not destroyed in the middle of this function.
+  auto self = weak_from_this().lock();
   VLOG(3) << "@" << partitionKey_.taskId
           << " Close UcxExchangeServer to remote " << partitionKey_.toString();
 

@@ -164,6 +164,12 @@ std::string UcxDestinationQueue::toString() {
 void UcxDataAvailable::notify() {
   if (callback) {
     VELOX_DCHECK(step.has_value());
+    if (!step.has_value()) {
+      // A queue sets the step with every callback. Without it, a Release build
+      // drops the notification instead of reading an empty optional.
+      LOG(ERROR) << "UcxDataAvailable has a callback and no step";
+      return;
+    }
     callback(std::move(*step));
   }
 }

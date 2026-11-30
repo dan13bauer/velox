@@ -243,6 +243,14 @@ std::variant<PartitionKey, std::string> decodeControlMessage(
 
   CloseBody body;
   std::memcpy(&body, data + sizeof(header), sizeof(body));
+  // A partition number is a non-negative int32, as the Communicator reads it.
+  if (body.destination >
+      static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
+    return fmt::format(
+        "Invalid UCX exchange close message destination: {}, the largest is {}",
+        body.destination,
+        std::numeric_limits<int32_t>::max());
+  }
   // The sender null-terminates, but a corrupt message may not.
   return PartitionKey{
       std::string(body.taskId, strnlen(body.taskId, sizeof(body.taskId))),

@@ -357,6 +357,10 @@ void UcxExchangeSource::sendCloseIfOwed() {
 }
 
 void UcxExchangeSource::cleanUp() {
+  // The unregister below may drop the last reference. Hold one to the end, so
+  // that the object is not destroyed in the middle of this function. Empty if
+  // no shared_ptr owns the object.
+  auto self = weak_from_this().lock();
   uint32_t value = static_cast<uint32_t>(getState());
   if (value != static_cast<uint32_t>(ReceiverState::Done)) {
     // Unexpected cleanup
@@ -620,7 +624,8 @@ void UcxExchangeSource::onHandshakeTimeout() {
       fmt::format(
           "No handshake response from producer within {} ms,",
           handshakeTimeout_.count()),
-      "the producer may run an older UCX exchange protocol version")));
+      "the producer may be unreachable, may have dropped the handshake, or may "
+      "run an older UCX exchange protocol version")));
   cleanUp();
 }
 
