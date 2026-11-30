@@ -41,7 +41,8 @@ enum class OutcomeKind : uint8_t {
 
 VELOX_DECLARE_ENUM_NAME(OutcomeKind);
 
-/// The decided end of a channel half. The first decision for a channel wins.
+/// The decided end of a channel's state on the producer or the consumer side.
+/// The first decision for a channel wins.
 struct ChannelOutcome {
   OutcomeKind kind{OutcomeKind::kClean};
 

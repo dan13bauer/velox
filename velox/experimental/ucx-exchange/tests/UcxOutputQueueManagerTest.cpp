@@ -454,7 +454,7 @@ TEST_F(UcxOutputQueueManagerTest, implementsOutputBufferManager) {
   EXPECT_EQ(mgr->stats(taskId), std::nullopt);
 }
 
-// The output half of the kUcx registration: the entry the manager is published
+// The output side of the kUcx registration: the entry the manager is published
 // under, and that a second registration replaces rather than rejects.
 TEST_F(UcxOutputQueueManagerTest, registersUcxOutputTransport) {
   // Start from a clean baseline so this case does not depend on registration
