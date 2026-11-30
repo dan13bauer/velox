@@ -41,6 +41,8 @@ void UcxOutputQueueManager::initializeTask(
     const std::string& /*transportOptions*/) {
   const std::string taskId = task->taskId();
   std::vector<UcxDataAvailable> notifications;
+  // The failure of a server that failed while the output queue was Pending.
+  std::optional<std::string> sendFailure;
   // Destroyed after the manager's lock is released.
   std::shared_ptr<UcxOutputQueue> replacedOutputQueue;
   std::vector<std::shared_ptr<UcxOutputQueue>> droppedOutputQueues;
@@ -73,7 +75,12 @@ void UcxOutputQueueManager::initializeTask(
       bool initialized{false};
       try {
         initialized = outputQueue->initialize(
-            task, numDestinations, numDrivers, kind, notifications);
+            task,
+            numDestinations,
+            numDrivers,
+            kind,
+            notifications,
+            sendFailure);
       } catch (...) {
         outputQueue->recordFailedInitialization(task);
         throw;
@@ -98,6 +105,12 @@ void UcxOutputQueueManager::initializeTask(
   }
   for (auto& notification : notifications) {
     notification.notify();
+  }
+  if (sendFailure.has_value()) {
+    LOG(ERROR) << "Failing UCX producer task " << taskId
+               << ", whose server failed before it initialized: "
+               << *sendFailure;
+    failTaskOnExecutor(std::move(task), std::move(*sendFailure));
   }
 }
 

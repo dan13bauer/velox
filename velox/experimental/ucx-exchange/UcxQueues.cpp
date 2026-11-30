@@ -241,7 +241,8 @@ bool UcxOutputQueue::initialize(
     int32_t numDestinations,
     uint32_t numDrivers,
     core::PartitionedOutputNode::Kind kind,
-    std::vector<UcxDataAvailable>& notifications) {
+    std::vector<UcxDataAvailable>& notifications,
+    std::optional<std::string>& sendFailure) {
   // Checked before any member changes, so that a failed initialization leaves
   // the output queue Pending for removeTask() to find.
   VELOX_CHECK_GE(
@@ -271,6 +272,8 @@ bool UcxOutputQueue::initialize(
     if (kind_ == core::PartitionedOutputNode::Kind::kPartitioned) {
       clearPendingReadersLocked(deferred);
     }
+    // A server failed while the output queue was Pending.
+    sendFailure = sendFailure_;
   }
   // The manager notifies outside its own lock. Publication releases no
   // destination and frees no chunk, so there is nothing else to defer.
@@ -345,6 +348,11 @@ bool UcxOutputQueue::isStalePending(
   }
   std::lock_guard<std::mutex> l(mutex_);
   if (state_ != OutputQueueState::kPending || numBoundReaders_ != 0) {
+    return false;
+  }
+  // A recorded server failure fails the task once it initializes, however
+  // late.
+  if (sendFailure_.has_value()) {
     return false;
   }
   // A failed initialization keeps the output queue while its Task lives, so
@@ -597,32 +605,46 @@ void UcxOutputQueue::consumerGone(int destination) {
 std::optional<std::string> UcxOutputQueue::sendFailed(
     int destination,
     std::string_view status) {
+  auto error = fmt::format(
+      "Failed to send to consumer over UCX, task {}: {}", taskId_, status);
+  // Kept by an Unpublished destination for a later reader.
+  const auto candidate = std::make_shared<const ChannelOutcome>(
+      ChannelOutcome::producerError(truncateProducerError(error)));
   Deferred deferred;
-  std::optional<std::string> error;
+  bool failTask{false};
   {
     std::lock_guard<std::mutex> l(mutex_);
-    auto* slot = findDestinationLocked(destination);
-    if (slot == nullptr) {
+    if (destination < 0) {
       return std::nullopt;
     }
-    // No setAllOutputConsumed(): the caller fails the task, and a finished
-    // task would drop that error.
-    const bool failTask = applyLocked(
-                              *slot,
-                              destination,
-                              DestinationEvent::kSendFailed,
-                              cleanOutcome(),
-                              deferred)
-                              .failTask;
-    if (failTask) {
-      error = fmt::format(
-          "Failed to send to consumer over UCX, task {}: {}", taskId_, status);
-      if (!sendFailure_.has_value()) {
-        sendFailure_ = error;
+    auto* slot = findDestinationLocked(destination);
+    if (slot == nullptr) {
+      // A server that failed before it asked for data. Once the count is
+      // final, a destination beyond it has no consumer waiting.
+      if (state_ == OutputQueueState::kRemoved ||
+          isDestinationCountFinalLocked()) {
+        return std::nullopt;
       }
+      slot = &unpublishedDestinations_[destination];
+    }
+    // No setAllOutputConsumed(): the caller fails the task, and a finished
+    // task would drop that error. A Pending output queue keeps the failure for
+    // initialize().
+    failTask = applyLocked(
+                   *slot,
+                   destination,
+                   DestinationEvent::kSendFailed,
+                   candidate,
+                   deferred)
+                   .failTask;
+    if (failTask && !sendFailure_.has_value()) {
+      sendFailure_ = error;
     }
   }
   deferred.run();
+  if (!failTask) {
+    return std::nullopt;
+  }
   return error;
 }
 

@@ -610,6 +610,8 @@ void UcxExchangeServer::failProducer(std::string_view reason) {
   if (auto error =
           outputQueue_->sendFailed(partitionKey_.destination, reason)) {
     LOG(ERROR) << *error;
+    // Null while the output queue is Pending: initializeTask() then fails the
+    // task with the recorded error.
     if (auto task = outputQueue_->task()) {
       UcxOutputQueueManager::failTaskOnExecutor(std::move(task), *error);
     }

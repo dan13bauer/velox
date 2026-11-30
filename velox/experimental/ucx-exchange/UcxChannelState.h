@@ -110,7 +110,8 @@ struct DestinationDecision {
 /// happens in normal races, leaves the state unchanged with no outcome, so the
 /// first decision wins. An impossible pair fails VELOX_DCHECK in Debug builds
 /// and is a late event in Release builds. 'candidate' is the outcome that
-/// kRemoved and kResultsDeleted propose; the other events ignore it.
+/// kRemoved and kResultsDeleted propose, and that kSendFailed proposes for an
+/// Unpublished destination; the other events ignore it.
 DestinationDecision decideDestination(
     DestinationState current,
     DestinationEvent event,

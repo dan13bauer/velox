@@ -225,8 +225,10 @@ class UcxOutputQueue : public std::enable_shared_from_this<UcxOutputQueue> {
   /// for its reader before the producer task initialized its output. The
   /// readers waiting on it are kept, and get their data once it is enqueued.
   /// Appends ready notifications for the caller to invoke outside manager
-  /// locks. Throws, and leaves the output queue Pending and unchanged, if
-  /// 'numDestinations' is negative.
+  /// locks. Sets 'sendFailure' to the error of a server that failed while the
+  /// output queue was Pending, for the caller to fail 'task' with outside
+  /// manager locks. Throws, and leaves the output queue Pending and unchanged,
+  /// if 'numDestinations' is negative.
   /// @return True, if initialization was successful, i.e. the output queue was
   /// Pending.
   bool initialize(
@@ -234,7 +236,8 @@ class UcxOutputQueue : public std::enable_shared_from_this<UcxOutputQueue> {
       int32_t numDestinations,
       uint32_t numDrivers,
       core::PartitionedOutputNode::Kind kind,
-      std::vector<UcxDataAvailable>& notifications);
+      std::vector<UcxDataAvailable>& notifications,
+      std::optional<std::string>& sendFailure);
 
   /// Returns the ID of the task this output queue belongs to.
   const std::string& taskId() const {
@@ -279,8 +282,12 @@ class UcxOutputQueue : public std::enable_shared_from_this<UcxOutputQueue> {
   /// Releases 'destination' because a send to its consumer failed while the
   /// endpoint stayed open, or its server failed, and frees its chunks. Returns
   /// the error for the caller to pass to Task::setError() outside every lock,
-  /// or nullopt if the destination was released already or is unpublished. A
-  /// later remove() ends the remaining consumers with the first such error.
+  /// or nullopt if the destination was released already or lies beyond the
+  /// final destination count. A destination that is not published yet keeps
+  /// the error for a later reader. A Pending output queue records the error,
+  /// and initialize() hands it to its caller, since no task exists to fail
+  /// yet. A later remove() ends the remaining consumers with the first such
+  /// error.
   std::optional<std::string> sendFailed(
       int destination,
       std::string_view status);
@@ -300,7 +307,8 @@ class UcxOutputQueue : public std::enable_shared_from_this<UcxOutputQueue> {
   /// True if the output queue is Pending, has no bound server, and was created
   /// more than 'timeout' before 'now'. Measured with steady_clock. A failed
   /// initialization is not stale while its Task lives, so that the output
-  /// queue, once removed, lives as long as the Task.
+  /// queue, once removed, lives as long as the Task. A recorded send failure
+  /// is never stale, so that the task fails when it initializes.
   bool isStalePending(
       std::chrono::steady_clock::time_point now,
       std::chrono::milliseconds timeout);
@@ -601,7 +609,8 @@ class UcxOutputQueue : public std::enable_shared_from_this<UcxOutputQueue> {
   // The error of the first send that failed the task. A failed send frees its
   // destination's chunks, so remove() reports this error instead of counting
   // the output left. While set, the output queue never finishes, so that the
-  // task's posted failure is not dropped.
+  // task's posted failure is not dropped. Recorded in a Pending output queue
+  // too, which initialize() hands to its caller to fail the task with.
   std::optional<std::string> sendFailure_;
 
   // The release callbacks of the bound readers, by destination.

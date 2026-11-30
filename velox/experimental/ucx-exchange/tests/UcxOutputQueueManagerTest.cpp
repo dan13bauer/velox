@@ -1122,6 +1122,42 @@ TEST_F(
   EXPECT_EQ(queueManager_->stats(taskId), std::nullopt);
 }
 
+// A Pending output queue that recorded a server's failure is kept past the
+// timeout, so that its producer task fails when it initializes, however late.
+TEST_F(UcxOutputQueueManagerTest, sweepKeepsPendingOutputQueueWithFailure) {
+  const std::string taskId = "stalePendingQueueWithFailure";
+  queueManager_ =
+      std::make_shared<UcxOutputQueueManager>(std::chrono::milliseconds{1});
+  auto outputQueue =
+      queueManager_->bindReader(taskId, 0, /*onReleased=*/nullptr);
+  EXPECT_TRUE(
+      outputQueue->sendFailed(0, "Exchange server failed: Injected failure")
+          .has_value());
+  queueManager_->releaseReader(outputQueue, 0);
+  outputQueue.reset();
+
+  std::this_thread::sleep_for(std::chrono::milliseconds{10});
+  auto other = initializeTask(
+      "sweepTriggerOfPendingWithFailure",
+      /*numDestinations=*/1,
+      /*numDrivers=*/1,
+      /*cleanup=*/false);
+  EXPECT_TRUE(queueManager_->stats(taskId).has_value());
+
+  auto task = makeProducerTask(taskId, pool_.get());
+  queueManager_->initializeTask(
+      task, core::PartitionedOutputNode::Kind::kPartitioned, 1, 1);
+  ASSERT_TRUE(exec::test::TaskMonitor::waitForFailure(*task, 3'000'000));
+  EXPECT_THAT(
+      task->errorMessage(),
+      testing::AllOf(
+          testing::HasSubstr(
+              "Failed to send to consumer over UCX, task " + taskId),
+          testing::HasSubstr("Exchange server failed: Injected failure")));
+  queueManager_->removeTask(taskId);
+  IntraNodeTransferRegistry::getInstance()->clearCancelledTask(taskId);
+}
+
 // The producer task of a stale Pending output queue claims it: its Released
 // destination stays Released, so the producer finishes without its consumer.
 TEST_F(UcxOutputQueueManagerTest, initializeClaimsStalePendingQueue) {
@@ -2093,6 +2129,51 @@ TEST_F(UcxOutputQueueManagerTest, releasedPendingOutputQueueHoldsNoReader) {
   ASSERT_TRUE(step.has_value());
   EXPECT_EQ(step->kind, ReaderStep::Kind::kStop);
   queueManager_->releaseReader(again, 0);
+  queueManager_->removeTask(taskId);
+  IntraNodeTransferRegistry::getInstance()->clearCancelledTask(taskId);
+}
+
+// A server that fails while its output queue is Pending has no task to fail.
+// The output queue records the failure, and initializeTask() posts the task's
+// failure to its executor, outside every lock. Without it, the failed server's
+// consumer would wait for metadata until the query's time limit. The recorded
+// failure keeps the output from finishing, so that the posted failure is not
+// dropped.
+TEST_F(
+    UcxOutputQueueManagerTest,
+    serverFailureWhilePendingFailsTaskAtInitialization) {
+  const std::string taskId = "serverFailureWhilePending";
+  queueManager_ = std::make_shared<UcxOutputQueueManager>();
+  auto outputQueue =
+      queueManager_->bindReader(taskId, 0, /*onReleased=*/nullptr);
+  const auto error = outputQueue->sendFailed(
+      0, "Exchange server failed: Injected server failure");
+  EXPECT_THAT(
+      error,
+      testing::Optional(
+          testing::HasSubstr(
+              "Failed to send to consumer over UCX, task " + taskId)));
+  EXPECT_EQ(outputQueue->destinationState(0), DestinationState::kReleased);
+  queueManager_->releaseReader(outputQueue, 0);
+
+  RecordingExecutor executor;
+  auto task = makeProducerTaskWithExecutor(taskId, pool_.get(), &executor);
+  queueManager_->initializeTask(
+      task, core::PartitionedOutputNode::Kind::kPartitioned, 1, 1);
+  EXPECT_EQ(executor.numAdds(), 1);
+  noMoreData(taskId);
+  EXPECT_FALSE(outputQueue->isFinished());
+
+  executor.openGate();
+  ASSERT_TRUE(exec::test::TaskMonitor::waitForFailure(*task, 3'000'000));
+  EXPECT_THAT(
+      task->errorMessage(),
+      testing::AllOf(
+          testing::HasSubstr(
+              "Failed to send to consumer over UCX, task " + taskId),
+          testing::HasSubstr(
+              "Exchange server failed: Injected server failure")));
+  EXPECT_FALSE(outputQueue->isFinished());
   queueManager_->removeTask(taskId);
   IntraNodeTransferRegistry::getInstance()->clearCancelledTask(taskId);
 }

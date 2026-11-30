@@ -4102,6 +4102,65 @@ DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, serverFailureFailsProducer) {
   }
 }
 
+// A server that fails on the Communicator thread while its output queue is
+// Pending has no producer task to fail yet. The producer task must fail once it
+// initializes: the server's consumer, which got its handshake response, waits
+// for metadata with no timeout.
+DEBUG_ONLY_TEST_F(
+    UcxExchangeFocusedTest,
+    serverFailureWhilePendingFailsProducer) {
+  using common::testutil::TestValue;
+  const bool testValuesEnabled = TestValue::enabled();
+  TestValue::enable();
+  SCOPE_EXIT {
+    if (!testValuesEnabled) {
+      TestValue::disable();
+    }
+  };
+
+  auto session =
+      startPendingSession(getUniqueTaskPrefix() + "serverFailureWhilePending");
+  SCOPE_EXIT {
+    cleanUpTerminalMetadataSession(session);
+  };
+  std::atomic<bool> injected{false};
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::ucx_exchange::UcxExchangeServer::process",
+      std::function<void(UcxExchangeServer*)>([&](UcxExchangeServer* server) {
+        if (server->getPartitionKey().taskId == session->taskId &&
+            !injected.exchange(true)) {
+          VELOX_FAIL("Injected server failure");
+        }
+      }));
+
+  // The Communicator loop runs the server, so that processElement() handles
+  // the throw as it does for any server.
+  {
+    auto server = session->server.lock();
+    ASSERT_NE(server, nullptr);
+    Communicator::getInstance()->addToWorkQueue(server);
+  }
+  EXPECT_TRUE(waitForServerDestroyed(session->server));
+  EXPECT_TRUE(injected.load());
+
+  queueManager()->initializeTask(
+      session->task,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      /*numDestinations=*/1,
+      /*numDrivers=*/1);
+  EXPECT_TRUE(
+      exec::test::TaskMonitor::waitForStateChange(
+          *session->task, TaskState::kFailed, 3'000'000))
+      << "Producer task state: " << session->task->state();
+  EXPECT_THAT(
+      session->task->errorMessage(),
+      testing::AllOf(
+          testing::HasSubstr(
+              "Failed to send to consumer over UCX, task " + session->taskId),
+          testing::HasSubstr(
+              "Exchange server failed: Injected server failure")));
+}
+
 // A source that closes while it waits for the handshake response sends the
 // close message at once: the producer's worker may have created a server, and
 // the close releases the destination whether or not that server exists. The
