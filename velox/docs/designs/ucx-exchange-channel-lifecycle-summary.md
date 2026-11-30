@@ -17,8 +17,8 @@ it. This note proposes one design: each side of a channel gets one state
 machine, kept in the object that already holds that side's task-wide state
 under one lock. Protocol messages are the only transitions between the
 two sides. The server and the source keep only their UCX progress. The protocol
-gets a version and changes without backward compatibility; workers of
-different versions never crash, and the query fails with a message instead.
+gets a version and changes without backward compatibility; queries that span
+workers of different versions fail gracefully.
 The design carries the fixes of the open PRs #19047 and #19701, in one
 change.
 
@@ -142,8 +142,8 @@ races came from those gaps.
   once its `Task` is gone, an unclaimed Pending one after a timeout, and a
   channel's state ends with its last participant.
 - Each side can be tested on its own, without UCX.
-- A worker never crashes on a peer of another protocol version; the query
-  fails with a message that names both versions.
+- Queries that span workers of different protocol versions fail gracefully
+  (see the protocol).
 
 ## Requirements
 
@@ -213,7 +213,10 @@ Unpublished, Open, Ended(outcome) or Released.
 
 A close for a task the producer's worker does not know creates a Pending
 output queue with that destination Released; a server whose handshake names a
-Released destination gets `kStop` and ends without sending.
+Released destination gets `kStop` and ends without sending. A new task with
+the same ID claims that output queue, unless another task's sweep dropped it
+after the timeout, so its destination starts Released; Presto does not reuse
+task IDs.
 A Pending output queue that no task claims needs a timeout: in Prestissimo, a
 DELETE that arrives before the CREATE means that `initializeTask()` and
 `removeTask()` are never called for the task. One sweep, in `initializeTask()`
@@ -239,8 +242,9 @@ endings fall into four groups:
   the server fails. The producer task fails, the coordinator aborts the
   query, and removal ends the remaining consumers with that error.
 
-A late event, such as a removal after the consumer closed, changes nothing:
-the first decision stands. An impossible pair, such as publishing a
+A late event, such as a removal after the consumer closed, or a server that
+fails before its destination is published, changes nothing: the first
+decision stands. An impossible pair, such as publishing a
 destination twice, changes nothing either, and a debug check (`VELOX_DCHECK`)
 names it. A chunk enqueued into a destination that is not Open is freed at
 once and not counted toward backpressure, so a producer after `LIMIT` does
@@ -271,7 +275,9 @@ into three groups, and again the first decision wins:
 A source with no handshake response after
 `cudf.exchange_handshake_timeout_ms` (30 s) fails and sends its close. A close
 to a producer of version 0 stays unmatched in that producer's UCX worker; it
-happens only during a rolling upgrade, whose spanning queries fail anyway.
+happens only during a rolling upgrade, whose spanning queries fail anyway. A
+source that closes while it waits for the response cancels that receive, so
+the producer's response stays unmatched in UCX; this is accepted.
 
 The consumer has finished when every source has Ended or been Released, and
 fails when any source ends with an error. Once it has failed or closed, the
@@ -302,11 +308,12 @@ race are settled by the source's state: only one is counted.
 - **A fixed prefix from version 1 on:** the active-message ID, the version at
   offset 0 and the channel ID at offset 4 of the handshake, and the 16-byte
   response on the channel-ID tag with the version at offset 8. Two versions
-  from 1 on reject each other at once, naming both.
+  from 1 on reject each other at once from the prefix, naming both, and fail
+  no producer task.
 - **Tags unique per consumer worker.** UCX matches tagged receives per UCX
   worker, so the consumer's Communicator gives each source a 32-bit channel ID
-  unique among its live sources. The server's tags use it instead of the
-  current design's hash.
+  unique among its live sources, from a counter that skips the IDs in use.
+  The server's tags use it instead of the current design's hash.
 - **An end message** replaces the metadata message with `atEnd`.
 - **One close message and one close receive per worker.** The Communicator
   hands each close to the output queue of the task it names, which releases
@@ -317,7 +324,9 @@ race are settled by the source's state: only one is counted.
   with type and length, then a 256-byte task ID and a 4-byte destination,
   tagged with the operation byte `0x05`, which the per-worker receive matches
   alone. Later types, such as a credit grant, come with a new protocol
-  version. A message of unknown type or wrong length is logged and dropped.
+  version. A message of unknown type, or whose length does not match its
+  type, is logged and dropped; UCXX reports no received length to check
+  against.
 - **No check that aborts the worker.** A message that cannot be decoded fails
   its channel, instead of failing a `VELOX_CHECK` inside a UCX callback.
 

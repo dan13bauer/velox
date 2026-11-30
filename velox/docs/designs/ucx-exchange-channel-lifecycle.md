@@ -27,9 +27,9 @@ design, which also carries the fixes of the open PRs #19047 and #19701:
 - Only protocol messages carry an outcome from one side to the other: the
   handshake, the end message with the producer's outcome, and the close
   message.
-- The protocol gets a version and changes without backward compatibility.
-  Workers that speak different versions never crash; the query fails with a
-  message that names both versions.
+- The protocol gets a version and changes without backward compatibility:
+  queries that span workers of different versions fail gracefully (see
+  Protocol).
 - The server and the source keep only their UCX progress. They report what
   happened on the wire to their side's state machine and act on its decisions.
 
@@ -282,8 +282,8 @@ between those steps.
   once its `Task` is gone, an unclaimed Pending one after a timeout, and a
   channel's state ends with its last participant.
 - Each side can be tested on its own, without UCX.
-- A worker never crashes on a peer that speaks another protocol version.
-  The query fails instead, with a message that names both versions.
+- Queries that span workers of different protocol versions fail gracefully
+  (see Protocol).
 
 ## Requirements
 
@@ -292,10 +292,9 @@ between those steps.
 - No change to the data encoding: `cudf::packed_columns` and its cuDF
   metadata stay as they are. Only the exchange's own messages change.
 - No backward compatibility. The exchange's messages may change in whatever
-  way is most efficient, under one condition: workers with an older or newer
-  version fail gracefully. Neither worker crashes, and the query fails with a
-  message that says why. A cluster runs one version; a query that spans
-  workers of two versions fails.
+  way is most efficient, under one condition: a query that spans workers of
+  two versions fails gracefully, with a message that says why. A cluster runs
+  one version.
 - UCX and UCXX remain the transport.
 - The data path stays zero-copy, with no new copies or synchronization per
   chunk.
@@ -425,6 +424,13 @@ ABORTED without a Velox `Task`, and the later CREATE returns at once.
 such output queue is small, but their number is unbounded over a long-lived
 worker.
 
+A late close for a task that was removed and swept also creates a Pending
+output queue, with its destination Released. A new task with the same ID
+claims that output queue when it initializes, unless another task's sweep
+dropped it after the Pending timeout, so its destination starts Released and
+its output for it is dropped. Presto task IDs carry an attempt number and are
+not reused; tests that reuse task IDs see this behavior.
+
 **The sweep.** One sweep drops the output queues that nothing claims any more.
 It runs in `initializeTask()`, and only there, so it removes old state where
 new state is added. It runs once per producer task, never per chunk or per
@@ -481,8 +487,8 @@ end marker (`kEndMarkerTaken`), removal (`kRemoved`), deleting the results
 | Unpublished, Open, Ended | the handshake response cannot be sent | Released | none for the consumer, which fails or gives up on its own |
 | Open, Ended | a send fails while the endpoint stays open | Released | error: the output queue fails the producer task with the send's error, so the coordinator aborts the query; the consumer, whose receive may never fail, is aborted with it |
 | Open, Ended | a server's `process()` throws on the Communicator thread | Released | error, as for a failed send: the output queue fails the producer task with the exception's message. The consumer is still there, so the failure is not taken for a consumer that is gone, which would let the task finish without the destination's rows |
-| Ended, Released | a late event: for Ended, `removeTask()` after the server took the end marker; for Released, `removeTask()`, `deleteResults()`, the close message after the endpoint closed, a last send that fails because the destination was released while it was pending, or publishing after its consumer closed | unchanged | no change, the first decision stands |
-| Unpublished, Open, Ended, Released | an impossible pair: publishing an Open or Ended destination, which is published once; the server taking the end marker of an Unpublished destination, which no server reads, or of an Ended or Released one, whose queue is gone; a send failing in an Unpublished destination, which sends nothing | unchanged | no change; a debug check (`VELOX_DCHECK`) names the pair |
+| Unpublished, Ended, Released | a late event: for Unpublished, a failed send or server reported before the destination is published, as by a server that fails while its output queue is Pending; the producer task is not failed, and the consumer waits until the coordinator aborts the query; for Ended, `removeTask()` after the server took the end marker; for Released, `removeTask()`, `deleteResults()`, the close message after the endpoint closed, a last send that fails because the destination was released while it was pending, or publishing after its consumer closed | unchanged | no change, the first decision stands |
+| Unpublished, Open, Ended, Released | an impossible pair: publishing an Open or Ended destination, which is published once; the server taking the end marker of an Unpublished destination, which no server reads, or of an Ended or Released one, whose queue is gone | unchanged | no change; a debug check (`VELOX_DCHECK`) names the pair |
 
 A late event happens in normal races and decides, frees and fails nothing. An
 impossible pair happens only through a bug. Its debug check throws a
@@ -581,10 +587,20 @@ close reaches the output queue either way (see Protocol). A Released
 destination never gets a consumer again.
 
 The handshake timeout, `cudf.exchange_handshake_timeout_ms`, is 30 s by
-default. A close to a producer of version 0, which never receives the version
-1 handshake (see Protocol), stays unmatched in that producer's UCX worker. It
-happens only during a rolling upgrade, whose queries that span the versions
-fail anyway.
+default. A source that times out fails with an error such as "No handshake
+response from producer within 30000 ms, host H:P, task T/0: the producer may
+run an older UCX exchange protocol version". A close to a producer of version
+0, which never receives the version 1 handshake (see Protocol), stays
+unmatched in that producer's UCX worker. It happens only during a rolling
+upgrade, whose queries that span the versions fail anyway.
+
+A source that closes while it waits for the handshake response cancels that
+receive, so the producer's response stays unmatched. An eager response waits
+in the consumer worker's queue of unexpected messages; a rendezvous response
+stays a pending send on the producer until the endpoint closes. If that send
+fails, the destination is released as for any lost response. This costs a
+small descriptor per close during the handshake and is accepted, since the
+close is sent at once.
 
 A consumer close and the end of a channel can race in four ways:
 
@@ -645,9 +661,12 @@ The design replaces the current wire format:
   matching space. In the current design, a tag's upper 32 bits are a hash of
   the task ID and destination, and two channels with equal hashes take each
   other's messages. In the design, the consumer's Communicator gives each new
-  source a 32-bit channel ID that no live source on that worker uses. The
-  source sends it in the handshake and uses it in its receives; the server
-  uses it instead of the hash in the tags of the response, metadata and data.
+  source a 32-bit channel ID that no live source on that worker uses. The IDs
+  come from a counter that skips 0 and the IDs still in use, so a closed
+  source's ID returns only after 2³² allocations, and a stale message to it
+  finds no new source. The source sends it in the handshake and uses it in
+  its receives; the server uses it instead of the hash in the tags of the
+  response, metadata and data.
   The close message keeps its tag, since its body names the channel, and the
   intra-node path uses no tags.
 - **An end message.** The last message of a channel is an end message with
@@ -658,9 +677,9 @@ The design replaces the current wire format:
 - **Control messages.** A source that leaves early sends one close message
   that names its channel by task ID and destination, not only the tag's
   32-bit hash. It is the first control message, a message from the consumer
-  to the producer after the handshake. Every control message starts with a
-  header that holds its type and the length of its body. The close body is a
-  256-byte task ID and a 4-byte destination. Its tag is the
+  to the producer after the handshake. Every control message starts with an
+  8-byte header that holds its type and the length of its body. The close
+  body is a 256-byte task ID and a 4-byte destination. Its tag is the
   operation byte `0x05` (`CLOSE_TAG`), with the channel's hash in the upper 32
   bits, which the receive ignores. Later types, such as a credit grant for
   flow control, which #19859 approaches today by counting on each side, reuse
@@ -673,7 +692,10 @@ The design replaces the current wire format:
   of the version. The Communicator handles each completed receive in its loop
   and posts the next one right away; a message that arrives in between waits
   in UCX. A message whose type is unknown, or whose length does not match its
-  type or the bytes received, is logged and dropped. Each close goes through
+  type or does not fit the receive buffer, is logged and dropped. The length
+  cannot be checked against the bytes received, since UCXX's tag receive does
+  not report them. Each receive gets a new zero-filled buffer, so the bytes
+  after a short message read as zeros. Each close goes through
   the output queue manager to the output queue of the task it names, so it
   releases the destination even if its server has ended or does not exist
   yet. With a receive per server, a close that arrives after its server ended
@@ -684,15 +706,14 @@ The design replaces the current wire format:
   message that cannot be decoded fails its channel with an error; a handshake
   too short to name its channel is logged and dropped.
 
-A worker meets a peer of another version in three ways. None of them crashes
-either worker, both keep serving other queries, and each fails the query with
-a message:
+A worker meets a peer of another version in three ways. In each, both workers
+keep serving other queries, and the query fails with a message:
 
 | Producer's worker | Consumer's worker | What happens |
 |---|---|---|
 | version 0 | version 1 | The producer's worker drops the handshake. The source fails the consumer after the handshake timeout, with a message that the producer may run an older protocol version. |
 | version 1 | version 0 | The handshake arrives under the old active-message ID, whose handler only rejects. It creates no server, logs the mismatch, and fails the producer task if it is Active on this worker. It sends a 16-byte response on the current design's response tag; the current source's 8-byte receive fails with a truncation error, which fails the consumer. A test must confirm that UCXX reports the truncation to the receive's callback as a status. |
-| version N ≥ 1 | version M ≥ 1 | The Acceptor creates no server and sends a response that rejects the handshake and names version N. The source fails the consumer at once with both versions. The Acceptor also fails the producer task if it is Active. |
+| version N ≥ 1 | version M ≥ 1 | The Acceptor reads only the prefix. It creates no server, logs the mismatch, and sends a response on the channel-ID tag that rejects the handshake and names version N. It fails no producer task, since the rest of the handshake follows a layout it does not know. The source fails the consumer at once with both versions, so the query fails. |
 
 ### Rules for both sides
 
@@ -713,8 +734,9 @@ a message:
   posted function holds the task; Prestissimo always runs tasks in parallel
   mode, which requires an executor. The output queue decides before the post,
   and the producer's other destinations keep working until `setError()` runs.
-  The Acceptor posts its version-mismatch failure to the Communicator loop, to
-  leave the UCX callback, and the loop posts `setError()`.
+  The Acceptor's handler for version 0 posts its failure of the producer task
+  to the Communicator loop, to leave the UCX callback, and the loop posts
+  `setError()`.
 - No thread blocks on a peer, with the one exception named under
   Requirements.
 - `initializeTask()` for a Removed task ID is the only time a `UcxOutputQueue`
@@ -940,7 +962,7 @@ races found in them.
 3. Later protocol changes each increment the protocol version.
 
 Every worker of a cluster must be upgraded together: during a rolling
-upgrade, the queries that span the two versions fail with the version error.
+upgrade, the queries that span the two versions fail (see Protocol).
 
 ## Open questions
 
