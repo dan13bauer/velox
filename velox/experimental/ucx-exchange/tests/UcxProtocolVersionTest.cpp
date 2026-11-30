@@ -382,10 +382,93 @@ TEST_F(UcxProtocolVersionTest, otherVersionIsRejected) {
   }
 }
 
+// A handshake of this worker's version whose size is not that of a handshake
+// of the version is rejected at once, from its prefix alone, on the tag of its
+// channel ID. The producer's worker cannot rely on the rest to name the task,
+// so it creates no server and leaves the task running.
+TEST_F(UcxProtocolVersionTest, malformedHandshakeIsRejected) {
+  {
+    const auto taskId = getUniqueTaskPrefix() + "malformedHandshakeConsumer";
+    auto task = makeProducerTask(taskId, pool_.get());
+    queueManager()->initializeTask(
+        task, core::PartitionedOutputNode::Kind::kPartitioned, 1, 1);
+    SCOPE_EXIT {
+      removeAndReleaseTask(task);
+    };
+    // Just the prefix, shorter than a version 1 handshake, and longer.
+    for (const size_t size :
+         {kHandshakePrefixSize, size_t{100}, sizeof(HandshakeMsg) + 8}) {
+      SCOPED_TRACE(size);
+      auto peer = FakeUcxPeer::connect("127.0.0.1", listenerPort());
+      auto handshake = makeHandshake(
+          taskId,
+          kChannelId,
+          std::min(size, sizeof(HandshakeMsg)),
+          kProtocolVersion);
+      handshake.resize(size);
+      peer->sendAm(
+          handshake.data(), handshake.size(), Communicator::kAmCallbackId);
+
+      // The rejection comes at once, on the tag of the channel ID.
+      const auto [status, bytes] = peer->receiveTag(
+          getHandshakeResponseTag(kChannelId), sizeof(HandshakeResponse), 3s);
+      ASSERT_EQ(status, UCS_OK);
+      std::array<uint8_t, sizeof(HandshakeResponse)> responseBytes{};
+      std::memcpy(responseBytes.data(), bytes.data(), responseBytes.size());
+      const auto response = decodeHandshakeResponse(responseBytes);
+      EXPECT_EQ(response.status, HandshakeStatus::kMalformedHandshake);
+      EXPECT_EQ(response.protocolVersion, 1u);
+    }
+
+    // Actions posted to the loop run in order, so a failure that a rejection
+    // posted has run once this one has.
+    auto loopPassed = std::make_shared<std::promise<void>>();
+    auto future = loopPassed->get_future();
+    Communicator::getInstance()->postToLoop(
+        [loopPassed] { loopPassed->set_value(); });
+    ASSERT_EQ(future.wait_for(3s), std::future_status::ready);
+    EXPECT_EQ(task->state(), exec::TaskState::kRunning);
+  }
+
+  expectOneChunkExchange();
+}
+
+// A source whose producer rejects its handshake as malformed fails its consumer
+// at once, not after the handshake timeout.
+TEST_F(UcxProtocolVersionTest, malformedHandshakeRejectionFailsSource) {
+  const auto taskId = getUniqueTaskPrefix() + "malformedHandshakeProducer";
+  const auto port = exec::test::Ports::findFreePort();
+  ASSERT_GT(port, kSplitUrlPortOffset);
+  auto peer = FakeUcxPeer::listen(port);
+  auto client = makeClient(port, taskId);
+
+  const auto handshake = peer->waitForHandshake(3s);
+  ASSERT_EQ(handshake.size(), sizeof(HandshakeMsg));
+  HandshakeResponse response{};
+  response.status = HandshakeStatus::kMalformedHandshake;
+  ASSERT_EQ(
+      peer->sendTag(
+          getHandshakeResponseTag(channelIdOf(handshake)),
+          &response,
+          sizeof(response),
+          3s),
+      UCS_OK);
+
+  EXPECT_EQ(
+      drainError(*client),
+      fmt::format(
+          "Producer rejected the handshake as malformed, host 127.0.0.1:{}, "
+          "task {}/0: this worker sent a handshake of 280 bytes of protocol "
+          "version 1",
+          port,
+          taskId));
+  client->close();
+}
+
 TEST_F(UcxProtocolVersionTest, shortHandshakeIsDropped) {
   const auto taskId = getUniqueTaskPrefix() + "shortHandshake";
-  // Shorter than the prefix, and shorter than a version 1 handshake.
-  for (const size_t size : {4, 100}) {
+  // Shorter than the prefix.
+  for (const size_t size : {4, 7}) {
     SCOPED_TRACE(size);
     auto peer = FakeUcxPeer::connect("127.0.0.1", listenerPort());
     const auto handshake =

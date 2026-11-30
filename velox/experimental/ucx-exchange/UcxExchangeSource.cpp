@@ -882,6 +882,18 @@ void UcxExchangeSource::onHandshakeResponse(
       *std::static_pointer_cast<std::array<uint8_t, sizeof(HandshakeResponse)>>(
           arg));
 
+  // The status values are those of this worker's version only.
+  if (response.protocolVersion == kProtocolVersion &&
+      response.status == HandshakeStatus::kMalformedHandshake) {
+    end(ChannelOutcome::transportError(formatError(
+        "Producer rejected the handshake as malformed,",
+        fmt::format(
+            "this worker sent a handshake of {} bytes of protocol version {}",
+            sizeof(HandshakeMsg),
+            kProtocolVersion))));
+    return;
+  }
+
   // A server of another version, or one that rejects this source, will not
   // serve it. An unknown status is a rejection too.
   if (response.status != HandshakeStatus::kAccepted ||

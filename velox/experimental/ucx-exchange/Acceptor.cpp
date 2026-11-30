@@ -124,6 +124,38 @@ std::string versionMismatchError(
       peerVersion);
 }
 
+// Sends a response of 'status', which rejects the handshake of channel
+// 'channelId', on the tag of that channel. Does not wait for the send to
+// complete. No server exists for the channel, so a lost response releases
+// nothing.
+void sendRejection(
+    const std::shared_ptr<EndpointRef>& epRef,
+    uint32_t channelId,
+    HandshakeStatus status) {
+  auto response = std::make_shared<HandshakeResponse>();
+  response->status = status;
+  [[maybe_unused]] auto sendRequest =
+      epRef->endpoint_
+          ->tagSendBuilder(
+              response.get(),
+              sizeof(*response),
+              ucxx::Tag{getHandshakeResponseTag(channelId)})
+          .callbackFunction(
+              [channelId, status](
+                  ucs_status_t sendStatus, std::shared_ptr<void> /*arg*/) {
+                // Runs inside UCX progress, so it throws nothing.
+                if (sendStatus != UCS_OK && sendStatus != UCS_ERR_CANCELED) {
+                  VLOG(0) << "Failed to send the HandshakeResponse that "
+                             "rejects the handshake on channel "
+                          << channelId << " with status "
+                          << static_cast<int>(status) << ": "
+                          << ucs_status_string(sendStatus);
+                }
+              })
+          .callbackData(response)
+          .build();
+}
+
 // Refuses a handshake of protocol version 'peerVersion' from the prefix alone:
 // sends a response that names this worker's version on the tag of
 // 'channelId' and logs the mismatch. Creates no server and fails no task,
@@ -135,25 +167,23 @@ void rejectOtherVersion(
     uint32_t peerVersion) {
   LOG(ERROR) << versionMismatchError(*epRef, peerVersion)
              << ". Channel: " << channelId;
-  auto response = std::make_shared<HandshakeResponse>();
-  response->status = HandshakeStatus::kVersionMismatch;
-  [[maybe_unused]] auto sendRequest =
-      epRef->endpoint_
-          ->tagSendBuilder(
-              response.get(),
-              sizeof(*response),
-              ucxx::Tag{getHandshakeResponseTag(channelId)})
-          .callbackFunction(
-              [channelId](ucs_status_t status, std::shared_ptr<void> /*arg*/) {
-                // Runs inside UCX progress, so it throws nothing.
-                if (status != UCS_OK && status != UCS_ERR_CANCELED) {
-                  VLOG(0) << "Failed to send the HandshakeResponse that "
-                             "rejects another protocol version on channel "
-                          << channelId << ": " << ucs_status_string(status);
-                }
-              })
-          .callbackData(response)
-          .build();
+  sendRejection(epRef, channelId, HandshakeStatus::kVersionMismatch);
+}
+
+// Refuses a handshake of this worker's version whose 'size' is not that of a
+// handshake of the version, from the prefix alone: sends a response on the tag
+// of 'channelId' and logs the handshake. Creates no server and fails no task,
+// since the rest of the handshake cannot name the task reliably. The consumer
+// fails its query at once, rather than after its handshake timeout.
+void rejectMalformedHandshake(
+    const std::shared_ptr<EndpointRef>& epRef,
+    uint32_t channelId,
+    size_t size) {
+  LOG(ERROR) << "Rejecting a UCX exchange handshake of protocol version "
+             << kProtocolVersion << " that must have " << sizeof(HandshakeMsg)
+             << " bytes: " << size << " bytes from " << epRef->getPeerIp()
+             << ", channel " << channelId;
+  sendRejection(epRef, channelId, HandshakeStatus::kMalformedHandshake);
 }
 
 // Refuses the handshake of 'key' from a consumer worker of protocol version 0:
@@ -235,10 +265,10 @@ void Acceptor::handleHandshake(
     rejectOtherVersion(epRef, handshake.channelId, handshake.protocolVersion);
     return;
   }
-  // A handshake too short to name its partition has no producer to serve it.
-  if (size < sizeof(HandshakeMsg)) {
-    LOG(ERROR) << "Dropping a UCX exchange handshake shorter than "
-               << sizeof(HandshakeMsg) << " bytes: " << size;
+  // The prefix names the channel, but a handshake of another size cannot name
+  // its partition reliably.
+  if (size != sizeof(HandshakeMsg)) {
+    rejectMalformedHandshake(epRef, handshake.channelId, size);
     return;
   }
   const PartitionKey key = makeKey(handshake.taskId, handshake.destination);

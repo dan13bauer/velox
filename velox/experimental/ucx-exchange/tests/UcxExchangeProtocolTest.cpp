@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "velox/common/base/Exceptions.h"
@@ -109,15 +110,22 @@ TEST(UcxExchangeProtocolTest, shortResponseReadsVersionZero) {
 }
 
 TEST(UcxExchangeProtocolTest, currentResponseRoundTrips) {
-  HandshakeResponse sent;
-  sent.status = HandshakeStatus::kVersionMismatch;
-  std::array<uint8_t, sizeof(HandshakeResponse)> bytes{};
-  std::memcpy(bytes.data(), &sent, sizeof(sent));
+  for (const auto& [status, wireValue] :
+       {std::pair{HandshakeStatus::kAccepted, 0},
+        std::pair{HandshakeStatus::kVersionMismatch, 1},
+        std::pair{HandshakeStatus::kMalformedHandshake, 2}}) {
+    SCOPED_TRACE(wireValue);
+    HandshakeResponse sent;
+    sent.status = status;
+    std::array<uint8_t, sizeof(HandshakeResponse)> bytes{};
+    std::memcpy(bytes.data(), &sent, sizeof(sent));
+    EXPECT_EQ(bytes[offsetof(HandshakeResponse, status)], wireValue);
 
-  const auto response = decodeHandshakeResponse(bytes);
-  EXPECT_FALSE(response.isIntraNodeTransfer);
-  EXPECT_EQ(response.status, HandshakeStatus::kVersionMismatch);
-  EXPECT_EQ(response.protocolVersion, kProtocolVersion);
+    const auto response = decodeHandshakeResponse(bytes);
+    EXPECT_FALSE(response.isIntraNodeTransfer);
+    EXPECT_EQ(response.status, status);
+    EXPECT_EQ(response.protocolVersion, kProtocolVersion);
+  }
 }
 
 TEST(UcxExchangeProtocolTest, closeTagUsesTheCloseOperation) {

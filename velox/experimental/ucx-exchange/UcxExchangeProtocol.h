@@ -138,6 +138,9 @@ enum class HandshakeStatus : uint8_t {
   kAccepted = 0,
   /// The server runs another protocol version and will not serve the source.
   kVersionMismatch = 1,
+  /// The handshake has the server's protocol version but not the size of a
+  /// handshake of that version. The server will not serve the source.
+  kMalformedHandshake = 2,
 };
 
 /// @brief Response sent from server to source after handshake.
