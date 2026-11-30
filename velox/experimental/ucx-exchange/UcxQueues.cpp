@@ -426,6 +426,16 @@ ChannelOutcome UcxOutputQueue::removalOutcomeLocked(
     return ChannelOutcome::producerError(
         truncateProducerError(std::string{kProducerNotInitializedError}));
   }
+  // A recorded send failure comes first: the task's error names it only once
+  // the posted setError() has run, which an executor that rejects the post
+  // prevents.
+  if (sendFailure_.has_value()) {
+    return ChannelOutcome::producerError(truncateProducerError(
+        fmt::format(
+            "Producer task failed to send its output. Task: {}, error: {}",
+            facts.taskId,
+            *sendFailure_)));
+  }
   if (!atEnd_) {
     return ChannelOutcome::producerError(truncateProducerError(
         fmt::format(
@@ -433,13 +443,6 @@ ChannelOutcome UcxOutputQueue::removalOutcomeLocked(
             facts.taskId,
             facts.state,
             facts.error)));
-  }
-  if (sendFailure_.has_value()) {
-    return ChannelOutcome::producerError(truncateProducerError(
-        fmt::format(
-            "Producer task failed to send its output. Task: {}, error: {}",
-            facts.taskId,
-            *sendFailure_)));
   }
   // Counts only the output that removal destroys: chunks still queued, chunks
   // kept for broadcast destinations not added yet, and intra-node chunks

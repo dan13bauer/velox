@@ -2145,6 +2145,46 @@ TEST_F(UcxOutputQueueManagerTest, removalAfterSendFailureReportsProducerError) {
   registry->clearCancelledTask(taskId);
 }
 
+// A send that fails before every driver has finished still makes removal end
+// the remaining consumers with the send's error, not with the task's: if the
+// executor rejected the posted setError(), the task's error does not name the
+// failed send.
+TEST_F(
+    UcxOutputQueueManagerTest,
+    removalBeforeAllDriversFinishReportsSendFailure) {
+  const std::string taskId = "removalBeforeAllDriversFinish";
+  auto task = initializeTask(taskId, /*numDestinations=*/2, /*numDrivers=*/2);
+  auto outputQueue =
+      queueManager_->bindReader(taskId, 0, /*onReleased=*/nullptr);
+  enqueue(taskId, 0, 10);
+  noMoreData(taskId);
+
+  auto error = outputQueue->sendFailed(0, "Injected send failure");
+  ASSERT_TRUE(error.has_value());
+  std::optional<ReaderStep> step;
+  queueManager_->getData(taskId, 1, storeStep(step));
+  EXPECT_FALSE(step.has_value());
+  queueManager_->releaseReader(outputQueue, 0);
+  queueManager_->removeTask(taskId);
+
+  const auto sendFailureError = testing::AllOf(
+      testing::HasSubstr(
+          "Producer task failed to send its output. Task: " + taskId),
+      testing::HasSubstr(
+          "Failed to send to consumer over UCX, task " + taskId +
+          ": Injected send failure"));
+  ASSERT_TRUE(step.has_value());
+  EXPECT_THAT(*step, isProducerError(sendFailureError));
+  auto registry = IntraNodeTransferRegistry::getInstance();
+  const auto cancelled =
+      registry->poll({taskId, /*destination=*/1, /*sequenceNumber=*/0});
+  ASSERT_TRUE(cancelled.has_value());
+  EXPECT_TRUE(cancelled->atEnd);
+  EXPECT_EQ(cancelled->outcome.kind, OutcomeKind::kProducerError);
+  EXPECT_THAT(cancelled->outcome.error, sendFailureError);
+  registry->clearCancelledTask(taskId);
+}
+
 // failTask() posts Task::setError() to the producer task's executor and
 // returns, so that the task's teardown does not run on the Communicator thread.
 TEST_F(UcxOutputQueueManagerTest, failTaskRunsOnTaskExecutor) {
