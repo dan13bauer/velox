@@ -126,10 +126,11 @@ class Communicator {
   /// @param ep The endpoint to be cleaned up later.
   void deferEndpointCleanup(std::shared_ptr<EndpointRef> ep);
 
-  /// @brief Defers cleanup of a cancelled UCXX request to the main loop.
-  /// The request (and the GPU buffers it references via its arg) will be
-  /// held alive until UCX has fully processed the cancellation.
-  /// Must only be called from the Communicator thread.
+  /// @brief Defers cleanup of a cancelled or replaced UCXX request to the
+  /// main loop. The request (and the GPU buffers it references via its arg)
+  /// will be held alive until UCX has completed it, and is freed in a later
+  /// iteration, outside every UCX callback. Safe to call from a request's own
+  /// completion callback. Must only be called from the Communicator thread.
   void deferRequestCleanup(std::shared_ptr<ucxx::Request> request);
 
   /// Runs 'action' on the Communicator thread, at the top of a later

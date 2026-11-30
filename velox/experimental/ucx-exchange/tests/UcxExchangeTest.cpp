@@ -3575,6 +3575,78 @@ TEST_F(UcxExchangeFocusedTest, consumerCloseReleasesProducer) {
   EXPECT_NE(task->state(), TaskState::kFailed);
 }
 
+// A source drops each metadata receive once it completes, and with it the
+// receive buffer of kMaxMetaBufSize bytes. Otherwise a source keeps one such
+// buffer for every chunk it received.
+DEBUG_ONLY_TEST_F(
+    UcxExchangeFocusedTest,
+    sourceDropsCompletedMetadataReceives) {
+  using common::testutil::TestValue;
+  const bool testValuesEnabled = TestValue::enabled();
+  TestValue::enable();
+  SCOPE_EXIT {
+    if (!testValuesEnabled) {
+      TestValue::disable();
+    }
+  };
+  std::mutex mutex;
+  std::vector<std::weak_ptr<std::vector<uint8_t>>> buffers;
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::ucx_exchange::UcxExchangeSource::getMetadata",
+      std::function<void(std::shared_ptr<std::vector<uint8_t>>*)>(
+          [&](std::shared_ptr<std::vector<uint8_t>>* buffer) {
+            std::lock_guard<std::mutex> lock(mutex);
+            buffers.emplace_back(*buffer);
+          }));
+
+  const auto taskId = getUniqueTaskPrefix() + "droppedMetadataReceives";
+  auto task = makeProducerTask(taskId, pool_.get());
+  queueManager()->initializeTask(
+      task,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      /*numDestinations=*/1,
+      /*numDrivers=*/1);
+  SCOPE_EXIT {
+    queueManager()->removeTask(taskId);
+  };
+  // No noMoreData(): the source posts the receive of an eleventh chunk.
+  const int32_t numChunks = 10;
+  for (int32_t chunk = 0; chunk < numChunks; ++chunk) {
+    queueManager()->enqueue(taskId, 0, makePackedColumns(100), /*numRows=*/100);
+  }
+
+  auto client = std::make_shared<UcxExchangeClient>(
+      taskId + "Consumer", /*destination=*/0, /*numberOfConsumers=*/1);
+  SCOPE_EXIT {
+    client->close();
+  };
+  client->addRemoteTaskId(remoteTaskUrl(taskId));
+  client->noMoreRemoteTasks();
+  for (int32_t chunk = 0; chunk < numChunks; ++chunk) {
+    auto table = nextTable(*client);
+    ASSERT_NE(table, nullptr) << "chunk " << chunk;
+    EXPECT_EQ(table->numRows, 100);
+  }
+
+  // The Communicator frees a replaced request in a later iteration of its
+  // loop, so the buffer of the tenth chunk may still be alive.
+  EXPECT_TRUE(waitUntil(
+      [&]() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return buffers.size() > numChunks;
+      },
+      std::chrono::milliseconds(3'000)));
+  std::lock_guard<std::mutex> lock(mutex);
+  ASSERT_GE(buffers.size(), numChunks);
+  int32_t numAlive{0};
+  for (int32_t chunk = 0; chunk < numChunks; ++chunk) {
+    if (!buffers[chunk].expired()) {
+      ++numAlive;
+    }
+  }
+  EXPECT_LE(numAlive, 1);
+}
+
 // A source that fails after its exchange queue decided to tell its producer's
 // server that the consumer is gone, and before UcxExchangeClient::close()
 // closes it, must still send the close message. Otherwise the producer's

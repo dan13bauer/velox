@@ -257,7 +257,9 @@ void Communicator::run() {
 
       // Clean up deferred requests that UCX has fully processed.
       // These are cancelled requests whose GPU buffers needed to stay
-      // alive until UCX finished any in-flight operations on them.
+      // alive until UCX finished any in-flight operations on them, and
+      // replaced requests, which may have been replaced inside their own
+      // completion callback.
       if (!deferredRequests_.empty()) {
         deferredRequests_.erase(
             std::remove_if(
