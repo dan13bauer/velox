@@ -33,6 +33,7 @@
 #include "velox/core/QueryConfig.h"
 #include "velox/exec/Driver.h"
 #include "velox/exec/OutputTransportRegistry.h"
+#include "velox/exec/tests/utils/TaskMonitor.h"
 #include "velox/experimental/cudf/CudfConfig.h"
 #include "velox/experimental/cudf/vector/CudfVector.h"
 #include "velox/experimental/ucx-exchange/UcxExchangeRegistration.h"
@@ -70,9 +71,10 @@ class UcxPartitionedOutputTest : public testing::Test {
     }
     queueManager_->removeTask(taskId_);
     // The deletions finish the output, and the finish posted to the task's
-    // executor holds the task. The task must be destroyed before pool_, which
-    // its plan's vectors were allocated from.
-    EXPECT_TRUE(waitForTestExecutor(std::chrono::seconds{3}));
+    // executor may hold the last reference to the task, whose plan's vectors
+    // were allocated from pool_. Waits until every task is destroyed.
+    driverCtx_.reset();
+    exec::test::TaskMonitor::waitForAllTasksDeleted();
   }
 
   // Builds the key column, marking the rows in 'nullRows' invalid.

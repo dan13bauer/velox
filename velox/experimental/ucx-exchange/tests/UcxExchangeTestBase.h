@@ -107,9 +107,10 @@ class UcxExchangeTestBase : public testing::Test {
 
   void SetUp() override;
 
-  // Waits for the functions posted to the test executor, such as the finish of
-  // a producer task, whose posted function may hold the last reference to the
-  // task. Its plan's vectors come from 'pool_'.
+  // Waits until every task is destroyed. A task can be destroyed on another
+  // thread after the case drops its references, such as a driver thread or the
+  // executor that runs its posted finish, and its plan's vectors come from
+  // 'pool_'.
   void TearDown() override;
 
   // Returns a split that makes the UcxExchange fetch partition 'partitionId' of

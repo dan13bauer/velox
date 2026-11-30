@@ -178,11 +178,14 @@ class UcxOutputQueueManagerTest : public testing::Test {
     queueManager_ = UcxOutputQueueManager::getInstanceRef();
   }
 
-  // The test executor may hold the last reference to a task whose output
-  // finished. The task must be destroyed before pool_, which its plan's
-  // vectors were allocated from.
+  // A finish posted to a task's executor may hold the last reference to the
+  // task, whose plan's vectors were allocated from pool_. Waits until every
+  // task is destroyed, which also covers a finish that is decided but not yet
+  // posted. Releases first a manager that the test made, with the tasks it
+  // holds.
   void TearDown() override {
-    EXPECT_TRUE(waitForTestExecutor(std::chrono::seconds{3}));
+    queueManager_.reset();
+    exec::test::TaskMonitor::waitForAllTasksDeleted();
   }
 
   // Waits until the posted finish of 'task' has run.
@@ -2248,6 +2251,8 @@ TEST_F(UcxOutputQueueManagerTest, sendFailureKeepsTaskFromFinishing) {
 
   noMoreData(taskId);
   fetchEndMarker(taskId, 1);
+  // No finish was posted.
+  EXPECT_EQ(executor.numAdds(), 1);
   EXPECT_FALSE(queueManager_->isFinished(taskId));
   EXPECT_EQ(task->state(), TaskState::kRunning);
 

@@ -16,14 +16,11 @@
 #include "velox/experimental/ucx-exchange/tests/UcxExchangeTestBase.h"
 
 #include <fmt/format.h>
-#include <gtest/gtest.h>
-
-#include <chrono>
 
 #include "velox/common/memory/Memory.h"
 #include "velox/exec/Exchange.h"
 #include "velox/exec/tests/utils/Ports.h"
-#include "velox/experimental/ucx-exchange/tests/UcxTestHelpers.h"
+#include "velox/exec/tests/utils/TaskMonitor.h"
 
 namespace facebook::velox::ucx_exchange {
 
@@ -94,7 +91,7 @@ void UcxExchangeTestBase::SetUp() {
 }
 
 void UcxExchangeTestBase::TearDown() {
-  EXPECT_TRUE(waitForTestExecutor(std::chrono::seconds{3}));
+  exec::test::TaskMonitor::waitForAllTasksDeleted();
 }
 
 exec::Split UcxExchangeTestBase::remoteSplit(

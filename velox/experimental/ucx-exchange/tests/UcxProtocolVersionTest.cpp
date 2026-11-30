@@ -341,13 +341,16 @@ TEST_F(UcxProtocolVersionTest, otherVersionIsRejected) {
     EXPECT_EQ(response.status, HandshakeStatus::kVersionMismatch);
     EXPECT_EQ(response.protocolVersion, 1u);
 
-    // Actions posted to the loop run in order, so a failure that the
-    // rejection posted has run once this one has.
+    // A rejection that failed the task would post the failure to the loop,
+    // which posts setError() to the task's executor. Actions posted to the
+    // loop run in order, so once this one has run, such a failure is posted,
+    // and once the executor is idle, it has run.
     auto loopPassed = std::make_shared<std::promise<void>>();
     auto future = loopPassed->get_future();
     Communicator::getInstance()->postToLoop(
         [loopPassed] { loopPassed->set_value(); });
     ASSERT_EQ(future.wait_for(3s), std::future_status::ready);
+    ASSERT_TRUE(waitForTestExecutor(3s));
     EXPECT_EQ(task->state(), exec::TaskState::kRunning);
   }
 
@@ -420,13 +423,16 @@ TEST_F(UcxProtocolVersionTest, malformedHandshakeIsRejected) {
       EXPECT_EQ(response.protocolVersion, 1u);
     }
 
-    // Actions posted to the loop run in order, so a failure that a rejection
-    // posted has run once this one has.
+    // A rejection that failed the task would post the failure to the loop,
+    // which posts setError() to the task's executor. Actions posted to the
+    // loop run in order, so once this one has run, such a failure is posted,
+    // and once the executor is idle, it has run.
     auto loopPassed = std::make_shared<std::promise<void>>();
     auto future = loopPassed->get_future();
     Communicator::getInstance()->postToLoop(
         [loopPassed] { loopPassed->set_value(); });
     ASSERT_EQ(future.wait_for(3s), std::future_status::ready);
+    ASSERT_TRUE(waitForTestExecutor(3s));
     EXPECT_EQ(task->state(), exec::TaskState::kRunning);
   }
 
