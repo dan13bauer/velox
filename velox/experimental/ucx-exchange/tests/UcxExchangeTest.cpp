@@ -4125,8 +4125,11 @@ TEST_F(UcxExchangeFocusedTest, consumerCloseReleasesProducer) {
 // source receives and drops what the producer's server sent before the server
 // learned of the close, until the server's end message acknowledges the close.
 // The source stays registered with the Communicator until then, so that its
-// receives complete. The server's sends all complete, and the server closes.
-DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, closeDrainsUntilTheAck) {
+// receives complete, and is destroyed after. The server's sends all complete,
+// and the server closes. The source holds its exchange queue until it is
+// destroyed, so that Release builds, which have no test values, see the end of
+// the drain through the queue.
+TEST_F(UcxExchangeFocusedTest, closeDrainsUntilTheAck) {
   using common::testutil::TestValue;
   const bool testValuesEnabled = TestValue::enabled();
   TestValue::enable();
@@ -4137,14 +4140,6 @@ DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, closeDrainsUntilTheAck) {
   };
   DrainRecorder drains;
   const auto taskId = getUniqueTaskPrefix() + "closeDrainsUntilTheAck";
-  ServerRecorder servers(taskId);
-  std::weak_ptr<UcxExchangeSource> source;
-  SCOPED_TESTVALUE_SET(
-      "facebook::velox::ucx_exchange::UcxExchangeClient::close",
-      std::function<void(UcxExchangeSource*)>([&](UcxExchangeSource* closed) {
-        source = closed->weak_from_this();
-      }));
-
   auto task = makeProducerTask(taskId, pool_.get());
   queueManager()->initializeTask(
       task,
@@ -4162,6 +4157,7 @@ DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, closeDrainsUntilTheAck) {
 
   auto client = std::make_shared<UcxExchangeClient>(
       taskId + "Consumer", /*destination=*/0, /*numberOfConsumers=*/1);
+  std::weak_ptr<UcxExchangeQueue> queue = client->queue();
   client->addRemoteTaskId(remoteTaskUrl(taskId));
   client->noMoreRemoteTasks();
   auto table = nextTable(*client);
@@ -4172,16 +4168,18 @@ DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, closeDrainsUntilTheAck) {
   // The client no longer holds the source.
   client.reset();
 
-  ASSERT_TRUE(drains.waitFor(1, std::chrono::milliseconds(3'000)));
+  EXPECT_TRUE(waitUntil(
+      [&]() { return queue.expired(); }, std::chrono::milliseconds(3'000)));
+  EXPECT_TRUE(waitForServersClosed(taskId));
+#ifndef NDEBUG
+  // The source ended its drain before it was destroyed.
   const auto results = drains.results();
   ASSERT_THAT(results, testing::SizeIs(1));
   EXPECT_TRUE(results[0].acknowledged);
   // The chunks after the one read, unless the source queued them before the
   // close.
   EXPECT_LE(results[0].numDroppedChunks, kNumChunks - 1);
-  EXPECT_TRUE(waitUntil(
-      [&]() { return source.expired(); }, std::chrono::milliseconds(3'000)));
-  EXPECT_TRUE(waitForServerDestroyed(servers.server()));
+#endif
   queueManager()->noMoreData(taskId);
   EXPECT_TRUE(waitForOutputFinished(taskId));
   EXPECT_NE(task->state(), TaskState::kFailed);
@@ -4190,7 +4188,9 @@ DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, closeDrainsUntilTheAck) {
 // A source that pauses for backpressure posts no receive, while the producer's
 // server sends small chunks ahead, which UCX sends eagerly into the consumer's
 // worker. The drain of the closed source takes every one of them, in order,
-// and then the acknowledgement on the next metadata tag.
+// and then the acknowledgement on the next metadata tag. Debug only: an eager
+// send completes without its receive, so only the drain's count of dropped
+// chunks shows the messages it took.
 DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, closeDrainsEagerChunksSentAhead) {
   if (isRendezvousOnly()) {
     GTEST_SKIP() << "Requires eager sends: a rendezvous send waits for its "
@@ -4261,17 +4261,17 @@ DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, closeDrainsEagerChunksSentAhead) {
   EXPECT_NE(task->state(), TaskState::kFailed);
 }
 
-// With rendezvous, the server of a paused source waits with the sends of its
-// next chunk posted: a send completes only once its receive matched it. The
-// drain of the closed source receives the chunk's metadata and posts a 0-byte
-// receive of its data, which completes the data send without moving the data.
-// The server then sends the acknowledgement, frees the chunk and closes.
-DEBUG_ONLY_TEST_F(
+// A source that pauses for backpressure posts no receive, while its producer's
+// server posts the sends of the next chunk. A chunk of 1'000'000 rows goes by
+// rendezvous whatever UCX_RNDV_THRESH says, so its data send completes only
+// once a receive matched it. The drain of the closed source receives the
+// chunk's metadata and posts a receive of 0 bytes for its data, which completes
+// the data send without moving the data. The server then frees the chunk,
+// sends the acknowledgement and closes. Without the drain, the data send stays
+// pending and keeps the server until the endpoint closes.
+TEST_F(
     UcxExchangeFocusedTest,
     closeWithPendingRendezvousSendFreesTheProducerChunk) {
-  if (!isRendezvousOnly()) {
-    GTEST_SKIP() << "Requires UCX_RNDV_THRESH=0";
-  }
   using common::testutil::TestValue;
   const bool testValuesEnabled = TestValue::enabled();
   TestValue::enable();
@@ -4283,11 +4283,6 @@ DEBUG_ONLY_TEST_F(
   DrainRecorder drains;
   const auto taskId = getUniqueTaskPrefix() + "closeWithPendingSend";
   ServerRecorder servers(taskId);
-  std::atomic<bool> paused{false};
-  SCOPED_TESTVALUE_SET(
-      "facebook::velox::ucx_exchange::UcxExchangeSource::pauseForBackpressure",
-      std::function<void(UcxExchangeSource*)>(
-          [&](UcxExchangeSource* /*source*/) { paused = true; }));
 
   auto task = makeProducerTask(taskId, pool_.get());
   queueManager()->initializeTask(
@@ -4298,33 +4293,51 @@ DEBUG_ONLY_TEST_F(
   SCOPE_EXIT {
     queueManager()->removeTask(taskId);
   };
-  constexpr int32_t kNumChunks{
-      UcxExchangeSource::kBackpressureHighWaterMark + 4};
-  for (int32_t chunk = 0; chunk < kNumChunks; ++chunk) {
-    queueManager()->enqueue(taskId, 0, makePackedColumns(100), /*numRows=*/100);
+  // As many small chunks as the source queues before it pauses, then the large
+  // one, and no noMoreData().
+  constexpr int32_t kNumSmallChunks{
+      UcxExchangeSource::kBackpressureHighWaterMark + 1};
+  for (int32_t chunk = 0; chunk < kNumSmallChunks; ++chunk) {
+    queueManager()->enqueue(
+        taskId, 0, makeSmallPackedColumns(100), /*numRows=*/100);
   }
+  queueManager()->enqueue(
+      taskId, 0, makePackedColumns(1'000'000), /*numRows=*/1'000'000);
 
   auto client = std::make_shared<UcxExchangeClient>(
       taskId + "Consumer", /*destination=*/0, /*numberOfConsumers=*/1);
+  std::weak_ptr<UcxExchangeQueue> queue = client->queue();
   client->addRemoteTaskId(remoteTaskUrl(taskId));
   client->noMoreRemoteTasks();
-  ASSERT_TRUE(waitUntil(
-      [&]() { return paused.load(); }, std::chrono::milliseconds(10'000)));
-  // The sends of the chunk after the queued ones are posted and pending.
+  // Nothing reads, so that the source pauses with the small chunks queued, and
+  // the server takes the large one.
   ASSERT_TRUE(waitUntil(
       [&]() {
-        return servers.isIn(
-            UcxExchangeServer::ServerState::WaitingForSendComplete);
+        const auto stats = queueManager()->stats(taskId);
+        return client->queue()->size() == kNumSmallChunks &&
+            stats.has_value() && stats->bufferedPages == 0;
       },
-      std::chrono::milliseconds(3'000)));
+      std::chrono::milliseconds(10'000)));
+  // Waits out the server's post of the large chunk's sends, which no state
+  // shows in Release. A close that comes first only weakens the case: the
+  // server then frees the chunk unsent.
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+#ifndef NDEBUG
+  ASSERT_TRUE(
+      servers.isIn(UcxExchangeServer::ServerState::WaitingForSendComplete));
+#endif
   client->close();
+  client.reset();
 
-  ASSERT_TRUE(drains.waitFor(1, std::chrono::milliseconds(3'000)));
+  EXPECT_TRUE(waitForServersClosed(taskId));
+  EXPECT_TRUE(waitUntil(
+      [&]() { return queue.expired(); }, std::chrono::milliseconds(3'000)));
+#ifndef NDEBUG
   const auto results = drains.results();
   ASSERT_THAT(results, testing::SizeIs(1));
   EXPECT_TRUE(results[0].acknowledged);
-  EXPECT_GE(results[0].numDroppedChunks, 1);
-  EXPECT_TRUE(waitForServerDestroyed(servers.server()));
+  EXPECT_EQ(results[0].numDroppedChunks, 1);
+#endif
   queueManager()->noMoreData(taskId);
   EXPECT_TRUE(waitForOutputFinished(taskId));
   EXPECT_NE(task->state(), TaskState::kFailed);
@@ -5030,8 +5043,8 @@ DEBUG_ONLY_TEST_F(
 // The close reaches the producer once it accepts, and so does the handshake:
 // UCP cannot cancel a send. The source drains its channel meanwhile: it
 // receives the producer's response to the handshake, and then the end message
-// that acknowledges the close.
-DEBUG_ONLY_TEST_F(
+// that acknowledges the close, and is destroyed only then.
+TEST_F(
     UcxExchangeFocusedTest,
     closeDuringStalledHandshakeDrainsResponseAndAck) {
   using common::testutil::TestValue;
@@ -5155,10 +5168,12 @@ DEBUG_ONLY_TEST_F(
     EXPECT_EQ(responseSend->getStatus(), UCS_OK);
     EXPECT_EQ(endSend->getStatus(), UCS_OK);
     EXPECT_TRUE(source.expired());
+#ifndef NDEBUG
     const auto results = drains.results();
     ASSERT_THAT(results, testing::SizeIs(1));
     EXPECT_TRUE(results[0].acknowledged);
     EXPECT_EQ(results[0].numDroppedChunks, 0);
+#endif
     EXPECT_EQ(queue->sourceState(sourceId), SourceState::kReleased);
     closeConnection(port, *peer);
   }
@@ -5168,7 +5183,7 @@ DEBUG_ONLY_TEST_F(
 // handshake creates no server, so nothing will acknowledge the close. The
 // drain ends at once, unacknowledged, rather than wait for its deadline, and
 // the consumer, which closed, does not fail.
-DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, rejectedHandshakeEndsTheDrain) {
+TEST_F(UcxExchangeFocusedTest, rejectedHandshakeEndsTheDrain) {
   using common::testutil::TestValue;
   const bool testValuesEnabled = TestValue::enabled();
   TestValue::enable();
@@ -5188,6 +5203,10 @@ DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, rejectedHandshakeEndsTheDrain) {
         /*accept=*/false);
     ASSERT_NE(session, nullptr);
     ASSERT_TRUE(closeSource(*session));
+    // The source drains, waiting for the response.
+    EXPECT_FALSE(waitUntil(
+        [&]() { return session->source.expired(); },
+        std::chrono::milliseconds(300)));
     EXPECT_THAT(drains.results(), testing::IsEmpty());
 
     HandshakeResponse response{};
@@ -5200,14 +5219,15 @@ DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, rejectedHandshakeEndsTheDrain) {
             std::chrono::seconds(3)),
         UCS_OK);
     // The drain deadline is 30 s.
-    ASSERT_TRUE(drains.waitFor(1, std::chrono::milliseconds(3'000)));
+    EXPECT_TRUE(waitUntil(
+        [&]() { return session->source.expired(); },
+        std::chrono::milliseconds(3'000)));
+#ifndef NDEBUG
     const auto results = drains.results();
     ASSERT_THAT(results, testing::SizeIs(1));
     EXPECT_FALSE(results[0].acknowledged);
     EXPECT_EQ(results[0].numDroppedChunks, 0);
-    EXPECT_TRUE(waitUntil(
-        [&]() { return session->source.expired(); },
-        std::chrono::milliseconds(3'000)));
+#endif
     EXPECT_EQ(
         session->queue->sourceState(session->sourceId), SourceState::kReleased);
     EXPECT_TRUE(isAtCleanEnd(*session->queue));
@@ -5216,7 +5236,7 @@ DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, rejectedHandshakeEndsTheDrain) {
 
 // A drain ends, unacknowledged, when the consumer's endpoint closes, since no
 // message can arrive then. The consumer, which closed, does not fail.
-DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, drainEndsOnEndpointClose) {
+TEST_F(UcxExchangeFocusedTest, drainEndsOnEndpointClose) {
   using common::testutil::TestValue;
   const bool testValuesEnabled = TestValue::enabled();
   TestValue::enable();
@@ -5230,6 +5250,10 @@ DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, drainEndsOnEndpointClose) {
       getUniqueTaskPrefix() + "drainEndpointClose", /*accept=*/true);
   ASSERT_NE(session, nullptr);
   ASSERT_TRUE(closeSource(*session));
+  // The source drains, waiting for a message.
+  EXPECT_FALSE(waitUntil(
+      [&]() { return session->source.expired(); },
+      std::chrono::milliseconds(300)));
   EXPECT_THAT(drains.results(), testing::IsEmpty());
 
   // Close the consumer's connection to the producer the way a dead peer does.
@@ -5246,13 +5270,14 @@ DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, drainEndsOnEndpointClose) {
   ASSERT_NE(endpoint, nullptr);
 
   // The drain deadline is 30 s.
-  ASSERT_TRUE(drains.waitFor(1, std::chrono::milliseconds(3'000)));
-  const auto results = drains.results();
-  ASSERT_THAT(results, testing::SizeIs(1));
-  EXPECT_FALSE(results[0].acknowledged);
   EXPECT_TRUE(waitUntil(
       [&]() { return session->source.expired(); },
       std::chrono::milliseconds(3'000)));
+#ifndef NDEBUG
+  const auto results = drains.results();
+  ASSERT_THAT(results, testing::SizeIs(1));
+  EXPECT_FALSE(results[0].acknowledged);
+#endif
   EXPECT_EQ(
       session->queue->sourceState(session->sourceId), SourceState::kReleased);
   EXPECT_TRUE(isAtCleanEnd(*session->queue));
@@ -5260,8 +5285,9 @@ DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, drainEndsOnEndpointClose) {
 
 // A producer that never acknowledges the close, such as one whose worker
 // hangs, cannot keep the closed source forever: the drain ends after the
-// handshake timeout, unacknowledged, and cancels the receive it posted.
-DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, drainEndsAfterTimeout) {
+// handshake timeout, unacknowledged, and cancels the receive it posted. The
+// consumer does not wait for the drain.
+TEST_F(UcxExchangeFocusedTest, drainEndsAfterTimeout) {
   using common::testutil::TestValue;
   const bool testValuesEnabled = TestValue::enabled();
   TestValue::enable();
@@ -5283,16 +5309,23 @@ DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, drainEndsAfterTimeout) {
   ASSERT_NE(session, nullptr);
   const auto closeTime = std::chrono::steady_clock::now();
   ASSERT_TRUE(closeSource(*session));
+  // The consumer is at its end while the source drains.
+  EXPECT_TRUE(isAtCleanEnd(*session->queue));
+  EXPECT_FALSE(session->source.expired());
 
-  ASSERT_TRUE(drains.waitFor(1, std::chrono::milliseconds(3'000)));
+  EXPECT_TRUE(waitUntil(
+      [&]() { return session->source.expired(); },
+      std::chrono::milliseconds(3'000)));
+  EXPECT_GE(
+      std::chrono::steady_clock::now() - closeTime,
+      std::chrono::milliseconds(500));
+#ifndef NDEBUG
   const auto results = drains.results();
   ASSERT_THAT(results, testing::SizeIs(1));
   EXPECT_FALSE(results[0].acknowledged);
   EXPECT_EQ(results[0].numDroppedChunks, 0);
   EXPECT_GE(*drains.firstEndTime() - closeTime, std::chrono::milliseconds(500));
-  EXPECT_TRUE(waitUntil(
-      [&]() { return session->source.expired(); },
-      std::chrono::milliseconds(3'000)));
+#endif
   EXPECT_TRUE(isAtCleanEnd(*session->queue));
 
   // A synchronous send completes only once a receive matched it. The drain
@@ -5310,7 +5343,8 @@ DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, drainEndsAfterTimeout) {
 
 // The drain deadline can pass while the acknowledgement arrives. The
 // acknowledgement ends the drain, and the deadline then does nothing: the
-// drain ends once, and the source sends no second close.
+// drain ends once, and the source sends no second close. Debug only: a test
+// value holds the deadline until the acknowledgement arrived.
 DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, drainTimeoutAfterAckDoesNothing) {
   using common::testutil::TestValue;
   const bool testValuesEnabled = TestValue::enabled();

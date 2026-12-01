@@ -325,10 +325,14 @@ void UcxExchangeSource::processClosed() {
       postDrainReceive();
       return;
     case ReceiverState::Done:
+      if (cleanedUp_) {
+        // The source sent its close already, as after its drain, and a late
+        // requeue, such as by the drain deadline, sends nothing.
+        return;
+      }
       // The source ended after the exchange queue decided that it tells the
       // server, as when a receive failed in between. Its receives failed or
-      // its end arrived, so there is nothing to drain. Nothing is sent after a
-      // drain, which cleaned up.
+      // its end arrived, so there is nothing to drain.
       sendCloseIfOwed();
       cleanUp();
       return;
