@@ -487,13 +487,8 @@ PartitionKey UcxExchangeSource::extractTaskAndDestinationId(
 }
 
 std::shared_ptr<UcxExchangeSource> UcxExchangeSource::getSelfPtr() {
-  std::shared_ptr<UcxExchangeSource> ptr;
-  try {
-    ptr = shared_from_this();
-  } catch (std::bad_weak_ptr& exp) {
-    ptr = nullptr;
-  }
-  return ptr;
+  // Null if no shared pointer owns the source, as during its destruction.
+  return weak_from_this().lock();
 }
 
 void UcxExchangeSource::enqueue(PackedTableWithStreamPtr data) {

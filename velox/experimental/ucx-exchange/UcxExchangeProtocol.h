@@ -249,7 +249,8 @@ using WireRowCountType = int32_t;
 
 /// The metadata of one chunk: a message of kind ProducerMessageKind::kChunk.
 /// Body: [cudf metadata size u64][cudf metadata][dataSizeBytes i64]
-/// [numRows i32]. The message has 29 bytes and the cuDF metadata.
+/// [numRows i32]. The message has 29 bytes plus the cuDF metadata; the 29
+/// include the 9-byte header.
 struct MetadataMsg {
   std::unique_ptr<std::vector<uint8_t>> cudfMetadata;
   WireDataSizeType dataSizeBytes;

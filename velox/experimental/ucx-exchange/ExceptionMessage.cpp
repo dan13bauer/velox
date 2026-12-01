@@ -33,15 +33,16 @@ std::string exceptionMessage(const std::exception_ptr& exception) {
   }
 }
 
-void endWorker(
+[[noreturn]] void endWorker(
     std::string_view what,
     const std::exception_ptr& exception,
     std::string_view failure) {
   if (failure.empty()) {
     LOG(FATAL) << what << ": " << exceptionMessage(exception);
+  } else {
+    LOG(FATAL) << what << ": " << exceptionMessage(exception)
+               << ". Its failure: " << failure;
   }
-  LOG(FATAL) << what << ": " << exceptionMessage(exception)
-             << ". Its failure: " << failure;
 }
 
 } // namespace facebook::velox::ucx_exchange

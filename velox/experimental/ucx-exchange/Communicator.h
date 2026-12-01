@@ -45,7 +45,7 @@ struct HostPort {
   bool operator==(HostPort const& other) const noexcept = default;
 };
 
-// Hash of HostPort, for the F14 map of endpoints.
+/// Hash of HostPort, for the F14 map of endpoints.
 struct HostPortHash {
   size_t operator()(HostPort const& hostPort) const noexcept {
     return folly::hash::hash_combine(hostPort.hostname, hostPort.port);
@@ -165,11 +165,13 @@ class Communicator {
   /// Safe to call from any thread.
   void releaseChannelId(uint32_t channelId);
 
-  /// Returns the URL of the coordinator.
+  /// Returns the URL of the coordinator, as given to initAndGet(). Not used in
+  /// production or by tests.
   [[nodiscard]] const std::string& getCoordinatorUrl();
 
-  /// @brief Get the listener's bound IP address.
-  /// Used for same-node detection in intra-node transfer optimization.
+  /// @brief Get the listener's bound IP address. Not used in production or by
+  /// tests: the Acceptor detects an intra-node transfer by comparing worker
+  /// IDs, see getWorkerId().
   /// @returns The IP address string from the UCXX listener, or empty if not
   /// initialized.
   [[nodiscard]] std::string getListenerIp() const;

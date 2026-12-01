@@ -31,7 +31,7 @@ std::string exceptionMessage(const std::exception_ptr& exception);
 /// 'exception' and, unless it is empty, 'failure'. For an exception that
 /// leaves a channel, a task or the Communicator loop neither failed nor
 /// finished, so that its queries would hang.
-void endWorker(
+[[noreturn]] void endWorker(
     std::string_view what,
     const std::exception_ptr& exception,
     std::string_view failure);

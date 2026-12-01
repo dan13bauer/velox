@@ -297,10 +297,8 @@ std::string truncateProducerError(std::string error) {
   return error;
 }
 
-SendFailureCause classifySendFailure(
-    bool cancelledByServer,
-    bool endpointAlive) {
-  if (cancelledByServer) {
+SendFailureCause classifySendFailure(bool closedByServer, bool endpointAlive) {
+  if (closedByServer) {
     return SendFailureCause::kNone;
   }
   return endpointAlive ? SendFailureCause::kSendFailed
