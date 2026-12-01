@@ -112,6 +112,22 @@ class IntraNodeTransferRegistry {
   [[nodiscard]] std::optional<IntraNodeTransferResult> poll(
       const IntraNodeTransferKey& key);
 
+  /// Sizes of a published transfer, read by peek() without retrieving it.
+  struct PublishedSize {
+    /// Bytes of the packed GPU buffer; 0 for the end-of-stream marker.
+    uint64_t gpuDataBytes{0};
+    /// Bytes of the serialized cuDF metadata; 0 for the end-of-stream marker.
+    uint64_t metadataBytes{0};
+    /// True for the end-of-stream marker, and for a cancelled task.
+    bool atEnd{false};
+  };
+
+  /// Returns the sizes of the transfer for 'key' once it is published, and
+  /// nullopt before. Leaves the transfer in place, so that the source can
+  /// reserve receive credit for its exact size before poll() retrieves it.
+  [[nodiscard]] std::optional<PublishedSize> peek(
+      const IntraNodeTransferKey& key);
+
   /// @brief Cancel all pending transfers for a task.
   /// Called when a producing task is removed. Subsequent poll() calls for
   /// this taskId will return an atEnd result instead of nullopt.

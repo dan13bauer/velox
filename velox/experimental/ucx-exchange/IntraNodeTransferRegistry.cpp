@@ -152,6 +152,35 @@ std::optional<IntraNodeTransferResult> IntraNodeTransferRegistry::poll(
   return result;
 }
 
+std::optional<IntraNodeTransferRegistry::PublishedSize>
+IntraNodeTransferRegistry::peek(const IntraNodeTransferKey& key) {
+  std::shared_ptr<IntraNodeTransferEntry> entry;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (cancelledTasks_.count(key.taskId)) {
+      return PublishedSize{.atEnd = true};
+    }
+    auto it = registry_.find(key);
+    if (it == registry_.end()) {
+      return std::nullopt;
+    }
+    entry = it->second;
+  }
+
+  std::lock_guard<std::mutex> entryLock(entry->entryMutex);
+  if (!entry->ready) {
+    return std::nullopt;
+  }
+  if (entry->atEnd || entry->data == nullptr) {
+    return PublishedSize{.atEnd = entry->atEnd};
+  }
+  return PublishedSize{
+      .gpuDataBytes = entry->data->gpu_data ? entry->data->gpu_data->size() : 0,
+      .metadataBytes =
+          entry->data->metadata ? entry->data->metadata->size() : 0,
+  };
+}
+
 void IntraNodeTransferRegistry::cancelTask(std::string_view taskId) {
   std::vector<std::shared_ptr<IntraNodeTransferEntry>> entriesToFulfill;
 

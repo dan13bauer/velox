@@ -203,11 +203,11 @@ class UcxExchangeSource
   // and posts the data receive.
   void startDataReceive(std::shared_ptr<DataAndMetadata> ptr);
 
-  // Reserves credit for the next intra-node payload before polling for it.
-  // Its size is unknown until the poll returns, so this reserves the average
-  // payload cost and corrects the reservation in onIntraNodeData(). Returns
-  // false, with this source on the wait list, if the reservation is refused.
-  bool reserveIntraNodeCredit();
+  // Reserves 'cost' for the intra-node payload the producer has published, so
+  // that a source never holds credit for a payload that does not exist yet.
+  // Returns false, with this source on the wait list, if the reservation is
+  // refused.
+  bool reserveIntraNodeCredit(uint64_t cost);
 
   /// @brief Called by the transport layer when data is available
   /// @param status indication by transport layer of transfer status

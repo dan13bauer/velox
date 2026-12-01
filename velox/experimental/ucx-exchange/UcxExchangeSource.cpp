@@ -144,16 +144,11 @@ void UcxExchangeSource::process() {
     case ReceiverState::ReadyToReceive: {
       // Backpressure is applied once the next payload's size is known: a
       // remote source waits for credit after the metadata arrives, and an
-      // intra-node source before it polls. While a source waits, the server's
-      // data send cannot complete, because it is a rendezvous with the receive
-      // this source has not posted.
+      // intra-node source after the producer publishes the payload. While a
+      // source waits, the producer cannot complete the transfer, because it
+      // is a rendezvous with the receive this source has not made.
       if (isIntraNodeTransfer_) {
         // INTRA-NODE TRANSFER: Use registry instead of UCXX
-        if (!reserveIntraNodeCredit()) {
-          setStateIf(
-              ReceiverState::ReadyToReceive, ReceiverState::WaitingForCredit);
-          break;
-        }
         setStateIf(
             ReceiverState::ReadyToReceive,
             ReceiverState::WaitingForIntraNodeData);
@@ -172,7 +167,7 @@ void UcxExchangeSource::process() {
       // A release woke this source from the credit wait list; ask again.
       if (pendingCredit_) {
         requestCreditAndReceive(std::move(pendingCredit_));
-      } else if (isIntraNodeTransfer_ && reserveIntraNodeCredit()) {
+      } else if (isIntraNodeTransfer_) {
         setStateIf(
             ReceiverState::WaitingForCredit,
             ReceiverState::WaitingForIntraNodeData);
@@ -275,18 +270,16 @@ void UcxExchangeSource::rescheduleWaiter(
   }
 }
 
-bool UcxExchangeSource::reserveIntraNodeCredit() {
-  if (reservedCost_ > 0) {
-    // Already reserved by an earlier poll of this payload.
-    return true;
-  }
+bool UcxExchangeSource::reserveIntraNodeCredit(uint64_t cost) {
+  // waitForIntraNodeData() retrieves the payload right after reserving, so
+  // no reservation is left over from an earlier attempt.
+  VELOX_CHECK_EQ(reservedCost_, 0, "Intra-node credit reserved twice");
   std::lock_guard<std::mutex> l(queue_->mutex());
-  const uint64_t estimate = queue_->averagePayloadCostLocked();
-  if (queue_->tryReserveLocked(estimate, getSelfPtr()) ==
+  if (queue_->tryReserveLocked(cost, getSelfPtr()) ==
       ReceiveAdmission::kWaiting) {
     return false;
   }
-  reservedCost_ = estimate;
+  reservedCost_ = cost;
   return true;
 }
 
@@ -817,10 +810,39 @@ void UcxExchangeSource::waitForIntraNodeData() {
 
   IntraNodeTransferKey key{
       partitionKey_.taskId, partitionKey_.destination, sequenceNumber_};
+  auto registry = IntraNodeTransferRegistry::getInstance();
 
-  auto result = IntraNodeTransferRegistry::getInstance()->poll(key);
+  // Reserve credit only once the payload exists, for its exact size. A source
+  // that held credit while its producer had nothing to send could keep the
+  // credit from sources whose producers do, and those producers may be the
+  // ones this producer is waiting on.
+  const auto published = registry->peek(key);
+  if (published.has_value() && !published->atEnd) {
+    const uint64_t cost = queue_->policy().payloadCost(
+        published->gpuDataBytes, published->metadataBytes);
+    if (!reserveIntraNodeCredit(cost)) {
+      // Off the work queue until a release reschedules this source. The
+      // payload stays in the registry until then.
+      setStateIf(
+          ReceiverState::WaitingForIntraNodeData,
+          ReceiverState::WaitingForCredit);
+      return;
+    }
+  }
+
+  auto result = published.has_value() ? registry->poll(key) : std::nullopt;
 
   if (!result.has_value()) {
+    if (reservedCost_ > 0) {
+      // The payload went away between peek() and poll(); give the credit back
+      // rather than hold it while polling again.
+      std::shared_ptr<CommElement> waiter;
+      {
+        std::lock_guard<std::mutex> l(queue_->mutex());
+        waiter = queue_->releaseLocked(std::exchange(reservedCost_, 0));
+      }
+      rescheduleWaiter(waiter);
+    }
     // Data not ready yet, re-queue to try again
     ++intraNodePollCount_;
     if (intraNodePollCount_ % 100 == 0) {
@@ -898,10 +920,9 @@ void UcxExchangeSource::onIntraNodeData(
   auto tableWithStream = std::make_unique<PackedTableWithStream>(
       std::move(packedTable), stream, numRows);
 
-  // The reservation was an estimate made before the size was known. The
-  // payload already exists on the producer, so it is counted at its real
-  // cost even if that exceeds the limit; the overshoot is at most this one
-  // payload.
+  // waitForIntraNodeData() reserved the cost peek() reported, which matches
+  // this payload, so the resize normally changes nothing. It keeps the
+  // accounting exact if the two ever differ.
   const uint64_t cost = queue_->policy().payloadCost(
       tableWithStream->gpuDataSize(),
       tableWithStream->packedTable->data.metadata

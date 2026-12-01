@@ -23,6 +23,7 @@
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
 #include <folly/Executor.h>
+#include <folly/ScopeGuard.h>
 #include <folly/synchronization/EventCount.h>
 #include <gtest/gtest-param-test.h>
 #include <gtest/gtest.h>
@@ -1304,6 +1305,128 @@ DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, creditReleaseDuringRefusalIsNotLost) {
   exchangeClient->close();
   queueManager()->removeTask(srcTaskId);
   config.intraNodeExchange = origIntraNode;
+}
+
+// An intra-node source must not hold receive credit while its producer has
+// published nothing. One producer publishes a page and then goes quiet; its
+// source asks for credit for the next page and keeps polling the registry.
+// With a limit that admits one payload at a time, a second producer's pages
+// must still get through. On a cluster, consumers that hold credit for
+// producers blocked on other destinations stop each other's producers, and
+// the query hangs.
+TEST_F(UcxExchangeFocusedTest, intraNodeQuietProducerDoesNotHoldCredit) {
+  const std::string taskPrefix = getUniqueTaskPrefix();
+  const std::string quietTaskId = taskPrefix + "quietProducer";
+  const std::string busyTaskId = taskPrefix + "busyProducer";
+  const std::string sinkTaskId = taskPrefix + "creditSink";
+  const int numPartitions = 1;
+  const int partitionId = 0;
+  const int numBusyChunks = 4;
+  const int numRowsPerChunk = 1000;
+
+  auto& config = cudf_velox::CudfConfig::getInstance();
+  const bool origIntraNode = config.intraNodeExchange;
+  config.intraNodeExchange = true;
+  auto restoreConfig =
+      folly::makeGuard([&]() { config.intraNodeExchange = origIntraNode; });
+
+  auto rowType = UcxTestData::kTestRowType;
+  for (const auto& taskId : {quietTaskId, busyTaskId}) {
+    auto task = createSourceTask(taskId, pool_, rowType);
+    queueManager()->initializeTask(
+        task,
+        core::PartitionedOutputNode::Kind::kPartitioned,
+        numPartitions,
+        /*numDrivers=*/1);
+  }
+
+  core::PlanNodeId exchangeNodeId;
+  auto sinkTask =
+      createExchangeTask(sinkTaskId, rowType, partitionId, exchangeNodeId);
+  // A limit of one byte admits a payload only when nothing else is held.
+  auto exchangeClient = std::make_shared<UcxExchangeClient>(
+      sinkTask->taskId(),
+      sinkTask->destination(),
+      /*numberOfConsumers=*/1,
+      /*maxBufferedBytes=*/1,
+      makeReceiveCreditPolicy(ConfiguredBytesPolicy::kName));
+  for (const auto& taskId : {quietTaskId, busyTaskId}) {
+    auto split = remoteSplit(taskId, partitionId);
+    auto remoteConnectorSplit =
+        std::dynamic_pointer_cast<exec::RemoteConnectorSplit>(
+            split.connectorSplit);
+    ASSERT_NE(remoteConnectorSplit, nullptr);
+    exchangeClient->addRemoteTaskId(remoteConnectorSplit->taskId);
+  }
+  exchangeClient->noMoreRemoteTasks();
+
+  uint64_t rowsReceived{0};
+  // Returns false at the end of the stream or if nothing arrives in time.
+  auto receiveOne = [&]() {
+    while (true) {
+      bool atEnd{false};
+      ContinueFuture future = ContinueFuture::makeEmpty();
+      auto data = exchangeClient->next(0, &atEnd, &future);
+      if (data != nullptr) {
+        rowsReceived += data->numRows;
+        return true;
+      }
+      if (atEnd || !std::move(future).wait(std::chrono::seconds(10))) {
+        return false;
+      }
+    }
+  };
+
+  // The quiet producer's first page sets the average payload cost.
+  {
+    auto stream = cuda::stream_ref{cudaStream_t{cudaStreamDefault}};
+    auto table = makeTable(numRowsPerChunk, rowType, stream);
+    auto packedColumns = std::make_unique<cudf::packed_columns>(
+        cudf::pack(table->view(), stream));
+    stream.sync();
+    queueManager()->enqueue(
+        quietTaskId, partitionId, std::move(packedColumns), numRowsPerChunk);
+  }
+  ASSERT_TRUE(receiveOne());
+
+  // Give the quiet producer's source the chance to take credit for a page
+  // that does not exist yet. A source that holds none never takes it, so
+  // this wait ends at the deadline then.
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < deadline) {
+    {
+      std::lock_guard<std::mutex> l(exchangeClient->queue()->mutex());
+      if (exchangeClient->queue()->reservedBytesLocked() > 0) {
+        break;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+
+  auto busyMock = std::make_shared<UcxPartitionedOutputMock>(
+      busyTaskId,
+      /*numDrivers=*/1,
+      numPartitions,
+      numBusyChunks,
+      numRowsPerChunk);
+  busyMock->run();
+  busyMock->joinThreads();
+  for (int chunk = 0; chunk < numBusyChunks; ++chunk) {
+    ASSERT_TRUE(receiveOne())
+        << "Busy producer's page " << chunk
+        << " did not arrive: the quiet producer's source holds the credit";
+  }
+
+  queueManager()->noMoreData(quietTaskId);
+  while (receiveOne()) {
+  }
+  EXPECT_EQ(
+      rowsReceived, static_cast<uint64_t>(1 + numBusyChunks) * numRowsPerChunk);
+
+  exchangeClient->close();
+  queueManager()->removeTask(quietTaskId);
+  queueManager()->removeTask(busyTaskId);
 }
 
 TEST_F(UcxExchangeFocusedTest, intraNodeTaskRemovalLivelock) {
