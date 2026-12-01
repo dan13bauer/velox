@@ -122,8 +122,8 @@ class UcxOutputQueueManager : public exec::OutputBufferManager {
   /// leaves: that is consumerGone().
   void deleteResults(std::string_view taskId, int destination);
 
-  /// @brief For tests: bindReader() followed by UcxOutputQueue::getData() for
-  /// a remote reader. Never releases the reader it binds.
+  /// @brief bindReader() followed by UcxOutputQueue::getData() for a remote
+  /// reader. Never releases the reader it binds. Used by tests only.
   /// @param taskId The unique taskId.
   /// @param destination The destination.
   /// @param notify The callback function.
@@ -158,7 +158,7 @@ class UcxOutputQueueManager : public exec::OutputBufferManager {
       int destination);
 
   /// Returns the number of servers bound to the output queue of 'taskId', or 0
-  /// if the task has none. For tests.
+  /// if the task has none. Used by tests only.
   int32_t numBoundReaders(std::string_view taskId);
 
   /// Returns true if the given task can use intra-node transfer.

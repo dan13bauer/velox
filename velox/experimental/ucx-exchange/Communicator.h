@@ -174,8 +174,8 @@ class Communicator {
   /// initialized.
   [[nodiscard]] std::string getListenerIp() const;
 
-  /// @brief Get the listener's bound port.
-  /// Used for same-node detection in intra-node transfer optimization.
+  /// @brief Get the listener's bound port. Used by tests only, to connect to
+  /// this worker.
   /// @returns The port number from the UCXX listener.
   [[nodiscard]] uint16_t getListenerPort() const;
 
@@ -188,8 +188,9 @@ class Communicator {
   }
 
   /// Returns true if the receive of close messages is posted and has not
-  /// completed. For the test environment, which calls it after run() returned
-  /// to check that the receive was cancelled before the worker is destroyed.
+  /// completed. Used by tests only: the test environment calls it after run()
+  /// returned to check that the receive was cancelled before the worker is
+  /// destroyed.
   bool hasPendingCloseReceive() const;
 
   /// Looks up the EndpointRef associated with a raw UCP endpoint handle.

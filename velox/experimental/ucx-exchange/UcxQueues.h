@@ -241,7 +241,8 @@ class UcxOutputQueue : public std::enable_shared_from_this<UcxOutputQueue> {
   /// lock.
   void addBoundReader();
 
-  /// Returns the number of servers bound to this output queue. For tests.
+  /// Returns the number of servers bound to this output queue. Used by tests
+  /// only.
   int32_t numBoundReaders();
 
   /// Unbinds the server of 'destination' and drops its release callback.
@@ -288,7 +289,7 @@ class UcxOutputQueue : public std::enable_shared_from_this<UcxOutputQueue> {
   void setOnReleased(int destination, std::function<void()> onReleased);
 
   /// Returns the state of 'destination'. A destination the output queue has not
-  /// seen is Unpublished. For tests.
+  /// seen is Unpublished. Used by tests only.
   DestinationState destinationState(int destination);
 
   /// True once Removed, its Task is gone (the weak pointer expired), and no

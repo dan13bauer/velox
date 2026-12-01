@@ -88,6 +88,7 @@ class UcxExchangeServer
 
   std::string toString();
 
+  /// Returns the task and destination this server serves. Used by tests only.
   const PartitionKey& getPartitionKey() const {
     return partitionKey_;
   }
