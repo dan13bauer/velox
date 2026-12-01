@@ -116,7 +116,6 @@ UcxExchangeSource::UcxExchangeSource(
       port_(port),
       taskId_(taskId),
       partitionKey_(partitionKey),
-      partitionKeyHash_(fnv1a_32(partitionKey_.toString())),
       channelId_(communicator->allocateChannelId()),
       queue_(std::move(queue)),
       sourceId_(sourceId) {
@@ -340,21 +339,20 @@ void UcxExchangeSource::sendClose() {
   VLOG(3) << toString() << " sending the close message";
   try {
     // The request holds 'message' until the send completes.
-    auto request = endpointRef_->endpoint_
-                       ->tagSendBuilder(
-                           message->data(),
-                           message->size(),
-                           ucxx::Tag{getCloseTag(partitionKeyHash_)})
-                       .callbackFunction([key = partitionKey_.toString()](
-                                             ucs_status_t status,
-                                             std::shared_ptr<void> /*arg*/) {
-                         if (status != UCS_OK) {
-                           VLOG(1) << "Failed to send the close message for "
-                                   << key << ": " << ucs_status_string(status);
-                         }
-                       })
-                       .callbackData(message)
-                       .build();
+    auto request =
+        endpointRef_->endpoint_
+            ->tagSendBuilder(
+                message->data(), message->size(), ucxx::Tag{getCloseTag()})
+            .callbackFunction(
+                [key = partitionKey_.toString()](
+                    ucs_status_t status, std::shared_ptr<void> /*arg*/) {
+                  if (status != UCS_OK) {
+                    VLOG(1) << "Failed to send the close message for " << key
+                            << ": " << ucs_status_string(status);
+                  }
+                })
+            .callbackData(message)
+            .build();
     communicator_->deferRequestCleanup(std::move(request));
   } catch (const std::exception& e) {
     // The producer then learns that its consumer is gone only when the

@@ -48,7 +48,6 @@ MetadataMsg makeChunk() {
       std::make_unique<std::vector<uint8_t>>(std::vector<uint8_t>{1, 2, 3});
   chunk.dataSizeBytes = 1'024;
   chunk.numRows = 7;
-  chunk.remainingBytes = {5, 6};
   return chunk;
 }
 
@@ -128,14 +127,17 @@ TEST(UcxExchangeProtocolTest, currentResponseRoundTrips) {
   }
 }
 
-TEST(UcxExchangeProtocolTest, closeTagUsesTheCloseOperation) {
-  const uint64_t taskHash = 0xABCD1234;
-  const auto tag = getCloseTag(taskHash);
-  EXPECT_EQ(tag >> 32, taskHash);
+// The close tag is the close operation with zero upper bits: the close
+// message's body names its task and destination.
+TEST(UcxExchangeProtocolTest, closeTagIsTheCloseOperationAlone) {
+  const auto tag = getCloseTag();
+  EXPECT_EQ(tag, CLOSE_TAG);
+  EXPECT_EQ(tag >> 32, 0);
   EXPECT_EQ(tag & kOperationTagMask, CLOSE_TAG);
-  EXPECT_NE(tag, getHandshakeResponseTag(taskHash));
-  EXPECT_NE(tag, getMetadataTag(taskHash, 0));
-  EXPECT_NE(tag, getDataTag(taskHash, 0));
+  EXPECT_EQ(tag & kSequenceNumberMask, 0);
+  EXPECT_NE(tag, getHandshakeResponseTag(0));
+  EXPECT_NE(tag, getMetadataTag(0, 0));
+  EXPECT_NE(tag, getDataTag(0, 0));
 }
 
 TEST(UcxExchangeProtocolTest, tagsKeepTheSequenceNumberInItsField) {
@@ -186,7 +188,35 @@ TEST(UcxExchangeProtocolTest, chunkRoundTrips) {
   EXPECT_EQ(*decoded.cudfMetadata, (std::vector<uint8_t>{1, 2, 3}));
   EXPECT_EQ(decoded.dataSizeBytes, 1'024);
   EXPECT_EQ(decoded.numRows, 7);
-  EXPECT_EQ(decoded.remainingBytes, (std::vector<int64_t>{5, 6}));
+}
+
+// A chunk's metadata message is the header, the cuDF metadata with its size,
+// the data size and the row count: 29 bytes and the cuDF metadata.
+TEST(UcxExchangeProtocolTest, chunkSizeIsTheFixedPartPlusTheCudfMetadata) {
+  constexpr size_t kFixedSize =
+      kHeaderSize + sizeof(uint64_t) + sizeof(int64_t) + sizeof(int32_t);
+  static_assert(kFixedSize == 29);
+  for (const size_t cudfSize : {size_t{0}, size_t{3}, size_t{1'000}}) {
+    SCOPED_TRACE(cudfSize);
+    MetadataMsg chunk;
+    chunk.cudfMetadata = std::make_unique<std::vector<uint8_t>>(cudfSize, 0xAB);
+    chunk.dataSizeBytes = 1'024;
+    chunk.numRows = 7;
+    EXPECT_EQ(chunk.getSerializedSize(), kFixedSize + cudfSize);
+
+    const auto bytes = toBytes(chunk.serialize());
+    ASSERT_EQ(bytes.size(), kFixedSize + cudfSize);
+    uint32_t totalSize{0};
+    std::memcpy(&totalSize, bytes.data() + kTotalSizeOffset, sizeof(totalSize));
+    EXPECT_EQ(totalSize, kFixedSize + cudfSize);
+    // The row count is the last field.
+    int32_t numRows{0};
+    std::memcpy(
+        &numRows,
+        bytes.data() + bytes.size() - sizeof(numRows),
+        sizeof(numRows));
+    EXPECT_EQ(numRows, 7);
+  }
 }
 
 TEST(UcxExchangeProtocolTest, chunkReadsFromALargerBuffer) {
@@ -393,16 +423,6 @@ TEST(UcxExchangeProtocolTest, decodeRejectsChunkLengthsBeyondMessage) {
   put<uint64_t>(metadata, kHeaderSize, UINT64_MAX);
   VELOX_ASSERT_THROW(
       decodeProducerMessage(metadata.data(), metadata.size()),
-      "Truncated chunk metadata");
-
-  // The count of remaining bytes is the last 8-byte field before its values.
-  auto remaining = bytes;
-  put<uint64_t>(
-      remaining,
-      bytes.size() - 2 * sizeof(int64_t) - sizeof(uint64_t),
-      UINT64_MAX);
-  VELOX_ASSERT_THROW(
-      decodeProducerMessage(remaining.data(), remaining.size()),
       "Truncated chunk metadata");
 }
 

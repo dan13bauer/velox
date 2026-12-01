@@ -22,12 +22,10 @@ namespace facebook::velox::ucx_exchange {
 
 ReaderStep ReaderStep::chunk(
     std::shared_ptr<cudf::packed_columns> chunk,
-    vector_size_t numRows,
-    std::vector<int64_t> remainingBytes) {
+    vector_size_t numRows) {
   ReaderStep step{Kind::kChunk};
   step.data = std::move(chunk);
   step.numRows = numRows;
-  step.remainingBytes = std::move(remainingBytes);
   return step;
 }
 
@@ -95,18 +93,7 @@ std::optional<ReaderStep> UcxDestinationQueue::getData(ReaderCallback notify) {
     VELOX_CHECK(queue_.empty(), "null marker found in the middle");
     return ReaderStep::end(ChannelOutcome::clean());
   }
-  std::vector<int64_t> remainingBytes;
-  remainingBytes.reserve(queue_.size());
-  // fill in the remainingbytes vector.
-  for (std::size_t i = 0; i < queue_.size(); ++i) {
-    if (queue_[i].data == nullptr) {
-      VELOX_CHECK_EQ(i, queue_.size() - 1, "null marker found in the middle");
-      break;
-    }
-    remainingBytes.push_back(queue_[i].data->gpu_data->size());
-  }
-  return ReaderStep::chunk(
-      std::move(page.data), page.numRows, std::move(remainingBytes));
+  return ReaderStep::chunk(std::move(page.data), page.numRows);
 }
 
 std::vector<std::shared_ptr<cudf::packed_columns>>

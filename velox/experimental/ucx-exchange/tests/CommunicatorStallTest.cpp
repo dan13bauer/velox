@@ -254,7 +254,7 @@ TEST_F(CommunicatorStallTest, closeMessageHandledWhileAnElementRequeuesItself) {
   const auto message = encodeCloseMessage(key);
   ASSERT_EQ(
       peer->sendTag(
-          getCloseTag(fnv1a_32(key.toString())),
+          getCloseTag(),
           message.data(),
           message.size(),
           std::chrono::seconds(3)),

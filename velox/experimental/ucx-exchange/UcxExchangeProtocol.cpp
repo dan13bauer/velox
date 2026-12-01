@@ -116,23 +116,6 @@ MetadataMsg decodeChunk(MessageReader& reader) {
   VELOX_CHECK(reader.read(chunk.dataSizeBytes), "{}: data size", kTruncated);
   VELOX_CHECK(reader.read(chunk.numRows), "{}: row count", kTruncated);
 
-  WireLengthType numRemaining = 0;
-  VELOX_CHECK(reader.read(numRemaining), "{}: remaining count", kTruncated);
-  VELOX_CHECK_LE(
-      numRemaining,
-      reader.remaining() / sizeof(WireRemainingElementType),
-      "{}: {} remaining sizes, {} bytes remain",
-      kTruncated,
-      numRemaining,
-      reader.remaining());
-  chunk.remainingBytes.resize(numRemaining);
-  VELOX_CHECK(
-      reader.readBytes(
-          chunk.remainingBytes.data(),
-          numRemaining * sizeof(WireRemainingElementType)),
-      "{}: remaining sizes",
-      kTruncated);
-
   return chunk;
 }
 
@@ -291,17 +274,6 @@ std::pair<std::shared_ptr<uint8_t>, size_t> MetadataMsg::serialize() {
   ptr += sizeof(dataSizeBytes);
 
   std::memcpy(ptr, &numRows, sizeof(numRows));
-  ptr += sizeof(numRows);
-
-  WireLengthType numRemaining = remainingBytes.size();
-  std::memcpy(ptr, &numRemaining, sizeof(numRemaining));
-  ptr += sizeof(numRemaining);
-
-  if (numRemaining > 0) {
-    auto bytesSize = numRemaining * sizeof(remainingBytes[0]);
-    std::memcpy(ptr, remainingBytes.data(), bytesSize);
-    ptr += bytesSize;
-  }
 
   return {std::move(buffer), totalSize};
 }

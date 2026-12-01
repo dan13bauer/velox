@@ -342,10 +342,7 @@ class UcxExchangeFocusedTest : public UcxExchangeTestBase {
       session->closeRequest =
           session->endpoint->endpoint_
               ->tagSendBuilder(
-                  message->data(),
-                  message->size(),
-                  ucxx::Tag{getCloseTag(
-                      fnv1a_32(PartitionKey{session->taskId, 0}.toString()))})
+                  message->data(), message->size(), ucxx::Tag{getCloseTag()})
               .callbackData(message)
               .build();
     }));
@@ -3649,13 +3646,12 @@ DEBUG_ONLY_TEST_F(
   }
   EXPECT_TRUE(waitUntil(
       [&]() { return source.expired(); }, std::chrono::milliseconds(3'000)));
+  const auto [closeStatus, close] = peer->receiveTag(
+      getCloseTag(), kMaxControlMessageSize, std::chrono::seconds(3));
+  ASSERT_EQ(closeStatus, UCS_OK);
   EXPECT_EQ(
-      peer->receiveTag(
-              getCloseTag(fnv1a_32(key.toString())),
-              kMaxControlMessageSize,
-              std::chrono::seconds(3))
-          .first,
-      UCS_OK);
+      decodeControlMessage(close.data(), close.size()),
+      (std::variant<PartitionKey, std::string>{key}));
 
   // A synchronous send completes only once a receive matched it. The closed
   // source cancelled its data receive, so none does.
@@ -4075,9 +4071,7 @@ TEST_F(UcxExchangeFocusedTest, closeDuringHandshakeIsSentAtOnce) {
   // The 3 s receive is the bound: a close that waited for the handshake
   // timeout, 30 s by default, would miss it.
   const auto [status, bytes] = peer->receiveTag(
-      getCloseTag(fnv1a_32(key.toString())),
-      kMaxControlMessageSize,
-      std::chrono::seconds(3));
+      getCloseTag(), kMaxControlMessageSize, std::chrono::seconds(3));
   ASSERT_EQ(status, UCS_OK);
   ASSERT_EQ(bytes.size(), kMaxControlMessageSize);
   EXPECT_EQ(
@@ -4115,9 +4109,7 @@ TEST_F(UcxExchangeFocusedTest, closedSourceSendsOnlyTheClose) {
   }));
 
   const auto [status, bytes] = peer->receiveTag(
-      getCloseTag(fnv1a_32(key.toString())),
-      kMaxControlMessageSize,
-      std::chrono::seconds(3));
+      getCloseTag(), kMaxControlMessageSize, std::chrono::seconds(3));
   ASSERT_EQ(status, UCS_OK);
   EXPECT_EQ(
       decodeControlMessage(bytes.data(), bytes.size()),
@@ -4203,14 +4195,13 @@ TEST_F(
                     .build();
     auto message =
         std::make_shared<std::vector<uint8_t>>(kMaxControlMessageSize);
-    auto closeReceive =
-        peer->tagRecvBuilder(
-                message->data(),
-                message->size(),
-                ucxx::Tag{getCloseTag(fnv1a_32(key.toString()))},
-                ucxx::TagMaskFull)
-            .callbackData(message)
-            .build();
+    auto closeReceive = peer->tagRecvBuilder(
+                                message->data(),
+                                message->size(),
+                                ucxx::Tag{getCloseTag()},
+                                ucxx::TagMaskFull)
+                            .callbackData(message)
+                            .build();
     deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     while ((!closeReceive->isCompleted() || handshakes.empty()) &&
            std::chrono::steady_clock::now() < deadline) {
@@ -4302,7 +4293,7 @@ TEST_F(UcxExchangeFocusedTest, handshakeTimeoutDuringStalledHandshakeSend) {
   auto closeReceive = peer->tagRecvBuilder(
                               message->data(),
                               message->size(),
-                              ucxx::Tag{getCloseTag(fnv1a_32(key.toString()))},
+                              ucxx::Tag{getCloseTag()},
                               ucxx::TagMaskFull)
                           .callbackData(message)
                           .build();
@@ -4466,7 +4457,6 @@ DEBUG_ONLY_TEST_F(
 TEST_F(UcxExchangeFocusedTest, closeBeforeHandshakeStopsServer) {
   const auto taskId = getUniqueTaskPrefix() + "closeBeforeHandshake";
   const PartitionKey key{taskId, 0};
-  const auto keyHash = fnv1a_32(key.toString());
   auto task = makeProducerTask(taskId, pool_.get());
   queueManager()->initializeTask(
       task,
@@ -4485,7 +4475,7 @@ TEST_F(UcxExchangeFocusedTest, closeBeforeHandshakeStopsServer) {
   const auto message = encodeCloseMessage(key);
   ASSERT_EQ(
       peer->sendTag(
-          getCloseTag(keyHash),
+          getCloseTag(),
           message.data(),
           message.size(),
           std::chrono::seconds(3)),
@@ -4557,7 +4547,7 @@ TEST_F(UcxExchangeFocusedTest, closeBeforeHandshakeArrivesStopsServer) {
   const auto message = encodeCloseMessage(key);
   ASSERT_EQ(
       peer->sendTag(
-          getCloseTag(fnv1a_32(key.toString())),
+          getCloseTag(),
           message.data(),
           message.size(),
           std::chrono::seconds(3)),
@@ -4644,7 +4634,7 @@ TEST_F(
       [&]() { return destinationState(taskId) == DestinationState::kOpen; },
       std::chrono::milliseconds(3'000)));
 
-  const auto closeTag = getCloseTag(fnv1a_32(key.toString()));
+  const auto closeTag = getCloseTag();
   auto unknown = encodeCloseMessage(key);
   const uint32_t unknownType = 7;
   std::memcpy(
@@ -4687,7 +4677,7 @@ TEST_F(
   const auto message = encodeCloseMessage(key);
   EXPECT_EQ(
       peer->sendTag(
-          getCloseTag(fnv1a_32(key.toString())),
+          getCloseTag(),
           message.data(),
           message.size(),
           std::chrono::seconds(3)),
@@ -4723,7 +4713,7 @@ TEST_F(
   const auto message = encodeCloseMessage(key);
   EXPECT_EQ(
       peer->sendTag(
-          getCloseTag(fnv1a_32(key.toString())),
+          getCloseTag(),
           message.data(),
           message.size(),
           std::chrono::seconds(3)),

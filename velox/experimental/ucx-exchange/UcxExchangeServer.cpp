@@ -404,7 +404,6 @@ void UcxExchangeServer::sendData() {
           std::make_unique<std::vector<uint8_t>>(*dataPtr_->metadata);
       metadataMsg.dataSizeBytes = dataPtr_->gpu_data->size();
       metadataMsg.numRows = dataNumRows_;
-      metadataMsg.remainingBytes = {};
       const auto metadataSize = metadataMsg.getSerializedSize();
       if (metadataSize > kMaxMetaBufSize) {
         // The consumer's receive cannot hold the message. Fail the query, as

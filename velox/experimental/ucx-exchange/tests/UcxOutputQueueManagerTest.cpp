@@ -251,7 +251,6 @@ class UcxOutputQueueManagerTest : public testing::Test {
     return [destination, &receivedEndMarker](ReaderStep step) {
       EXPECT_FALSE(receivedEndMarker) << "for destination " << destination;
       EXPECT_TRUE(isCleanEnd(step)) << "for destination " << destination;
-      EXPECT_TRUE(step.remainingBytes.empty());
       receivedEndMarker = true;
     };
   }
@@ -348,7 +347,6 @@ class UcxOutputQueueManagerTest : public testing::Test {
       future.wait();
       ASSERT_TRUE(future.isReady());
       auto& response = future.value();
-      ASSERT_EQ(response.remainingBytes.size(), 0);
       // The destination is Released after a clean end: the reader stops
       // without a second end.
       ASSERT_EQ(response.kind, ReaderStep::Kind::kStop);
@@ -627,7 +625,6 @@ TEST_F(UcxOutputQueueManagerTest, endStepIsClean) {
   EXPECT_EQ(steps[1].outcome, ChannelOutcome::clean());
   EXPECT_EQ(steps[1].data, nullptr);
   EXPECT_EQ(steps[1].numRows, 0);
-  EXPECT_TRUE(steps[1].remainingBytes.empty());
   queueManager_->deleteResults(taskId, 0);
   queueManager_->removeTask(taskId);
 }
@@ -2541,7 +2538,6 @@ TEST_F(UcxOutputQueueManagerTest, callbackFiredOnDeleteResults) {
       testing::Optional(isProducerError(
           testing::HasSubstr(
               "Producer task discarded its output before sending all of it"))));
-  EXPECT_TRUE(step->remainingBytes.empty());
   EXPECT_EQ(step->numRows, 0);
 
   task->requestAbort().wait();
@@ -2906,7 +2902,6 @@ TEST_F(UcxOutputQueueManagerTest, unpublishedReadersDoNotAmplifyBackpressure) {
     queueManager_->getData(taskId, destination, [&](ReaderStep step) {
       EXPECT_TRUE(isCleanEnd(step));
       EXPECT_EQ(step.numRows, 0);
-      EXPECT_TRUE(step.remainingBytes.empty());
       EXPECT_TRUE(queueManager_->stats(taskId).has_value());
       ++endCount;
     });

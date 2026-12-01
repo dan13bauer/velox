@@ -40,7 +40,7 @@ namespace facebook::velox::ucx_exchange {
 struct ReaderStep {
   /// What a step carries.
   enum class Kind : uint8_t {
-    /// 'data', 'numRows' and 'remainingBytes' are set.
+    /// 'data' and 'numRows' are set.
     kChunk,
     /// No more chunks follow. 'outcome' says how the channel ended.
     kEnd,
@@ -56,17 +56,13 @@ struct ReaderStep {
   /// packed table with no columns cannot report one: cuDF derives num_rows()
   /// from the columns. kChunk only.
   vector_size_t numRows{0};
-  /// The sizes of the chunks remaining in the queue. kChunk only.
-  std::vector<int64_t> remainingBytes;
   /// How the channel ended. kEnd only.
   ChannelOutcome outcome;
 
-  /// Returns a kChunk step. 'numRows' is the logical row count of 'chunk', and
-  /// 'remainingBytes' the sizes of the chunks still queued.
+  /// Returns a kChunk step. 'numRows' is the logical row count of 'chunk'.
   static ReaderStep chunk(
       std::shared_ptr<cudf::packed_columns> chunk,
-      vector_size_t numRows,
-      std::vector<int64_t> remainingBytes);
+      vector_size_t numRows);
 
   /// Returns a kEnd step that carries 'outcome'.
   static ReaderStep end(ChannelOutcome outcome);

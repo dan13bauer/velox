@@ -323,9 +323,6 @@ class UcxExchangeSource
   const std::string taskId_;
 
   const PartitionKey partitionKey_;
-  // The FNV-1a hash of 'partitionKey_', the upper 32 bits of the close tag,
-  // which the producer's receive ignores.
-  const uint32_t partitionKeyHash_;
   // The upper 32 bits of the tags of the handshake response, the metadata and
   // the data, which no other live source on this worker uses. Sent in the
   // handshake.

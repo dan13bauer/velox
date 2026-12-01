@@ -231,8 +231,9 @@ TEST_F(UcxProtocolVersionTest, silentProducerTimesOut) {
           "protocol version",
           port,
           taskId));
-  const auto [status, bytes] = peer->receiveTag(
-      getCloseTag(fnv1a_32(key.toString())), kMaxControlMessageSize, 3s);
+  // The close tag is the close operation alone.
+  const auto [status, bytes] =
+      peer->receiveTag(getCloseTag(), kMaxControlMessageSize, 3s);
   ASSERT_EQ(status, UCS_OK);
   EXPECT_EQ(
       decodeControlMessage(bytes.data(), bytes.size()),

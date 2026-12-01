@@ -42,8 +42,8 @@ namespace facebook::velox::ucx_exchange {
 //   gives each source and the source sends in its handshake. UCX matches tagged
 //   receives per worker, so tags must be unique among all channels whose source
 //   is on the same consumer worker, and no live source on a worker shares its
-//   channel ID with another. The close tag holds the FNV-1a hash of the
-//   partition key instead, which its receive ignores.
+//   channel ID with another. In the close tag these bits are zero: the close
+//   message's body names its task and destination.
 // - Bits 31..24 (1 byte): Operation type (metadata, data, handshake response,
 //   or close).
 // - Bits 23..0  (3 bytes): Sequence number of the chunk exchanged between 2
@@ -96,10 +96,10 @@ inline uint64_t getHandshakeResponseTag(uint64_t channelId) {
 /// with the FNV-1a hash of the partition key in place of the channel ID.
 uint64_t getLegacyHandshakeResponseTag(const PartitionKey& key);
 
-// Gets the tag used for the close message, which a source sends to its server.
-// Note: taskHash is implicitly converted to 64 bits.
-inline uint64_t getCloseTag(uint64_t taskHash) {
-  return (taskHash << 32) | CLOSE_TAG;
+// Gets the tag used for the close message, which a source sends to its server:
+// the close operation alone. Every close travels on this tag.
+inline constexpr uint64_t getCloseTag() {
+  return CLOSE_TAG;
 }
 
 /// @brief Request that is sent from the client (UcxExchangeSource) to the
@@ -243,14 +243,13 @@ enum class ProducerMessageKind : uint8_t {
 /// ensures serialize() and decodeProducerMessage() agree on field widths.
 using WireLengthType = uint64_t;
 using WireDataSizeType = int64_t;
-using WireRemainingElementType = int64_t;
 /// A cuDF table's row count is a cudf::size_type, so it cannot exceed
 /// 2^31 - 1 and needs no more than 32 bits on the wire.
 using WireRowCountType = int32_t;
 
 /// The metadata of one chunk: a message of kind ProducerMessageKind::kChunk.
 /// Body: [cudf metadata size u64][cudf metadata][dataSizeBytes i64]
-/// [numRows i32][remaining count u64][remainingBytes i64...]
+/// [numRows i32]. The message has 29 bytes and the cuDF metadata.
 struct MetadataMsg {
   std::unique_ptr<std::vector<uint8_t>> cudfMetadata;
   WireDataSizeType dataSizeBytes;
@@ -261,8 +260,6 @@ struct MetadataMsg {
   /// row count once it has been packed. Bounded by cudf::size_type, which is
   /// also what bounds the CudfVector the consumer rebuilds.
   WireRowCountType numRows;
-
-  std::vector<WireRemainingElementType> remainingBytes;
 
   uint32_t getSerializedSize() const {
     // The header: the magic number, the message size and the kind.
@@ -275,9 +272,6 @@ struct MetadataMsg {
     totalSize += sizeof(dataSizeBytes);
     // numRows
     totalSize += sizeof(numRows);
-    // remainingBytes: length and then the data.
-    totalSize += sizeof(WireLengthType); // for numRemaining count
-    totalSize += remainingBytes.size() * sizeof(remainingBytes[0]);
 
     return totalSize;
   }
