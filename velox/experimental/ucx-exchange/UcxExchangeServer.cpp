@@ -168,6 +168,9 @@ void UcxExchangeServer::process() {
         if (!self) {
           return; // Object was destroyed, safe to ignore
         }
+        common::testutil::TestValue::adjust(
+            "facebook::velox::ucx_exchange::UcxExchangeServer::onStep",
+            self.get());
         // Check if close() was called - avoid processing if we're shutting
         // down
         if (self->closed_.load(std::memory_order_acquire)) {
@@ -181,6 +184,14 @@ void UcxExchangeServer::process() {
         VLOG(3) << "@" << self->partitionKey_.taskId
                 << " Found data for client: " << self->partitionKey_.toString();
         std::lock_guard<std::mutex> lock(self->dataMutex_);
+        // A step handed out before the Release can arrive after process()
+        // acted on it. The end message then carries the outcome that the
+        // output queue decided, and the step's chunk is freed unsent.
+        // process() reads 'released_' before prepareCloseAck() takes this
+        // lock, so a step that passes this check is overwritten there.
+        if (self->released_.load(std::memory_order_acquire)) {
+          return;
+        }
         VELOX_CHECK_NULL(self->dataPtr_, "Data pointer exists: Illegal state!");
         switch (step.kind) {
           case ReaderStep::Kind::kChunk:
@@ -253,9 +264,10 @@ void UcxExchangeServer::process() {
 }
 
 bool UcxExchangeServer::onDestinationReleased() {
-  // The destination's consumer closed, or its output was deleted. A server
-  // that is done, or whose consumer cannot receive an end message, closes. An
-  // intra-node source reads nothing after its close.
+  // The destination's consumer closed, its output was deleted, or the
+  // producer released it with an error. A server that is done, or whose
+  // consumer cannot receive an end message, closes. An intra-node source reads
+  // nothing after its close.
   if (isIntraNodeTransfer_ || getState() == ServerState::Done ||
       !isEndpointAlive()) {
     setState(ServerState::Done);
@@ -272,10 +284,13 @@ bool UcxExchangeServer::onDestinationReleased() {
 }
 
 void UcxExchangeServer::prepareCloseAck() {
+  // The output queue decides the outcome, whatever step arrived: a step handed
+  // out before the Release may never reach the server.
+  auto outcome = outputQueue_->releasedOutcome(partitionKey_.destination);
   std::lock_guard<std::mutex> lock(dataMutex_);
   dataPtr_.reset();
   dataNumRows_ = 0;
-  endOutcome_ = ChannelOutcome::clean();
+  endOutcome_ = std::move(outcome);
   setState(ServerState::DataReady);
 }
 

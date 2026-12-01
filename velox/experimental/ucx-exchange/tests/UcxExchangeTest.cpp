@@ -3455,6 +3455,124 @@ DEBUG_ONLY_TEST_F(
   EXPECT_TRUE(waitForOutputFinished(taskId));
 }
 
+// A driver's enqueue() can hand chunk 0 to the waiting server before the close
+// arrives, while the step that carries it reaches the server only after the
+// server acknowledged the close. The server drops that step: the consumer gets
+// the end message, and no chunk or second end after it.
+DEBUG_ONLY_TEST_F(UcxExchangeFocusedTest, chunkHandedOutBeforeCloseIsNotSent) {
+  using common::testutil::TestValue;
+  const bool testValuesEnabled = TestValue::enabled();
+  TestValue::enable();
+  SCOPE_EXIT {
+    if (!testValuesEnabled) {
+      TestValue::disable();
+    }
+  };
+  const auto taskId = getUniqueTaskPrefix() + "chunkHandedOutBeforeClose";
+  auto task = makeProducerTask(taskId, pool_.get());
+  queueManager()->initializeTask(
+      task,
+      core::PartitionedOutputNode::Kind::kPartitioned,
+      /*numDestinations=*/1,
+      /*numDrivers=*/1);
+  SCOPE_EXIT {
+    queueManager()->removeTask(taskId);
+  };
+
+  std::mutex serverMutex;
+  std::weak_ptr<UcxExchangeServer> server;
+  std::atomic<std::thread::id> driverThread{};
+  std::atomic<bool> stepHeld{false};
+  std::atomic<bool> stepAllowed{false};
+  std::atomic<bool> lateStepApplied{false};
+  // Holds the step of the driver's enqueue() before the server takes its lock.
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::ucx_exchange::UcxExchangeServer::onStep",
+      std::function<void(UcxExchangeServer*)>([&](UcxExchangeServer* stepped) {
+        if (stepped->getPartitionKey().taskId != taskId ||
+            std::this_thread::get_id() != driverThread.load()) {
+          return;
+        }
+        stepHeld = true;
+        waitUntil(
+            [&]() { return stepAllowed.load(); },
+            std::chrono::milliseconds(10'000));
+      }));
+  // Lets the held step through at the server's first step after it posted the
+  // acknowledgement, and waits for the step to be applied.
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::ucx_exchange::UcxExchangeServer::process",
+      std::function<void(UcxExchangeServer*)>([&](UcxExchangeServer* stepped) {
+        if (stepped->getPartitionKey().taskId != taskId) {
+          return;
+        }
+        {
+          std::lock_guard<std::mutex> lock(serverMutex);
+          server = stepped->weak_from_this();
+        }
+        if (stepHeld.load() && !stepAllowed.load() &&
+            stepped->getState() ==
+                UcxExchangeServer::ServerState::WaitingForSendComplete) {
+          stepAllowed = true;
+          waitUntil(
+              [&]() { return lateStepApplied.load(); },
+              std::chrono::milliseconds(3'000));
+        }
+      }));
+
+  auto peer = FakeUcxPeer::connect(
+      "127.0.0.1", Communicator::getInstance()->getListenerPort());
+  // The fake consumer has its own worker, so any channel ID is unique there.
+  constexpr uint32_t kChannelId{42};
+  ASSERT_EQ(handshake(*peer, taskId, kChannelId), HandshakeStatus::kAccepted);
+  ASSERT_TRUE(waitUntil(
+      [&]() {
+        std::lock_guard<std::mutex> lock(serverMutex);
+        auto locked = server.lock();
+        return locked != nullptr &&
+            locked->getState() ==
+            UcxExchangeServer::ServerState::WaitingForDataFromQueue;
+      },
+      std::chrono::milliseconds(3'000)));
+  // The step that asked for data has finished: the server's step and this
+  // action both run on the Communicator thread.
+  ASSERT_TRUE(runOnCommunicator([] {}));
+
+  std::thread driver([&]() {
+    driverThread = std::this_thread::get_id();
+    queueManager()->enqueue(taskId, 0, makePackedColumns(100), /*numRows=*/100);
+    lateStepApplied = true;
+  });
+  SCOPE_EXIT {
+    stepAllowed = true;
+    driver.join();
+  };
+  ASSERT_TRUE(waitUntil(
+      [&]() { return stepHeld.load(); }, std::chrono::milliseconds(3'000)));
+
+  ASSERT_EQ(sendClose(*peer, taskId), UCS_OK);
+  EXPECT_TRUE(receiveCleanEnd(*peer, getMetadataTag(kChannelId, 0)));
+  EXPECT_EQ(
+      peer->receiveTag(
+              getDataTag(kChannelId, 0),
+              kMaxMetaBufSize,
+              std::chrono::milliseconds(500))
+          .first,
+      UCS_ERR_TIMED_OUT);
+  EXPECT_EQ(
+      peer->receiveTag(
+              getMetadataTag(kChannelId, 1),
+              kMaxMetaBufSize,
+              std::chrono::milliseconds(500))
+          .first,
+      UCS_ERR_TIMED_OUT);
+  EXPECT_TRUE(stepAllowed.load());
+  EXPECT_TRUE(lateStepApplied.load());
+  EXPECT_TRUE(waitForServersClosed(taskId));
+  queueManager()->noMoreData(taskId);
+  EXPECT_TRUE(waitForOutputFinished(taskId));
+}
+
 // A close that arrives while the data of chunk 0 is in flight is acknowledged
 // after that send completed, on the metadata tag of chunk 1. A consumer that
 // does not want the data posts a receive shorter than the message: it then
@@ -3546,6 +3664,45 @@ TEST_F(UcxExchangeFocusedTest, ackThatCannotBeSentDoesNotFailProducer) {
   EXPECT_TRUE(
       exec::test::TaskMonitor::waitForStateChange(
           *session->task, TaskState::kFinished, 3'000'000));
+}
+
+// A Release that carries an error, as when a producer out of GPU memory deletes
+// the results of a destination not published yet, ends the channel with that
+// error. The consumer, which did not close, must not read a clean end that
+// hides the output it never got.
+TEST_F(UcxExchangeFocusedTest, errorReleaseSendsTheProducerError) {
+  auto session =
+      startPendingSession(getUniqueTaskPrefix() + "errorReleaseOfBoundServer");
+  SCOPE_EXIT {
+    cleanUpTerminalMetadataSession(session);
+  };
+  ASSERT_FALSE(session->server.expired());
+
+  // On the Communicator thread, so that the server's next step sees both the
+  // Release and the end step that carries the error.
+  ASSERT_TRUE(runOnCommunicator(
+      [this, session] { queueManager()->deleteResults(session->taskId, 0); }));
+
+  auto buffer = std::make_shared<std::vector<uint8_t>>(kMaxMetaBufSize);
+  ASSERT_EQ(
+      receive(
+          session,
+          getMetadataTag(session->channelId, 0),
+          buffer->data(),
+          buffer->size(),
+          buffer),
+      UCS_OK);
+  const auto message = decodeProducerMessage(buffer->data(), buffer->size());
+  ASSERT_TRUE(std::holds_alternative<ChannelOutcome>(message));
+  const auto& outcome = std::get<ChannelOutcome>(message);
+  EXPECT_EQ(outcome.kind, OutcomeKind::kProducerError);
+  EXPECT_THAT(
+      outcome.error,
+      testing::HasSubstr(
+          "Producer task discarded its output before sending all of it. "
+          "Task: " +
+          session->taskId));
+  EXPECT_TRUE(waitForServerDestroyed(session->server));
 }
 
 // An endpoint that closes before a source's stream ended fails the consumer
