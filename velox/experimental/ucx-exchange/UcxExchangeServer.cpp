@@ -144,14 +144,12 @@ void UcxExchangeServer::process() {
   if (closed_.load(std::memory_order_acquire)) {
     return;
   }
-  if (released_.load(std::memory_order_acquire)) {
-    // The destination's consumer is gone, or its output was deleted.
-    setState(ServerState::Done);
-    close();
-    return;
-  }
   common::testutil::TestValue::adjust(
       "facebook::velox::ucx_exchange::UcxExchangeServer::process", this);
+  if (released_.load(std::memory_order_acquire) && !acknowledgingClose_ &&
+      !onDestinationReleased()) {
+    return;
+  }
   switch (state_) {
     case ServerState::Created:
       setState(ServerState::ReadyToTransfer);
@@ -252,6 +250,33 @@ void UcxExchangeServer::process() {
       close();
       break;
   };
+}
+
+bool UcxExchangeServer::onDestinationReleased() {
+  // The destination's consumer closed, or its output was deleted. A server
+  // that is done, or whose consumer cannot receive an end message, closes. An
+  // intra-node source reads nothing after its close.
+  if (isIntraNodeTransfer_ || getState() == ServerState::Done ||
+      !isEndpointAlive()) {
+    setState(ServerState::Done);
+    close();
+    return false;
+  }
+  acknowledgingClose_ = true;
+  // A posted send completes before the end message goes on the next tag:
+  // UCP cannot cancel a send, and the consumer drains up to the end message.
+  if (getState() != ServerState::WaitingForSendComplete) {
+    prepareCloseAck();
+  }
+  return true;
+}
+
+void UcxExchangeServer::prepareCloseAck() {
+  std::lock_guard<std::mutex> lock(dataMutex_);
+  dataPtr_.reset();
+  dataNumRows_ = 0;
+  endOutcome_ = ChannelOutcome::clean();
+  setState(ServerState::DataReady);
 }
 
 void UcxExchangeServer::onEndpointClosed(std::string_view reason) {
@@ -580,18 +605,24 @@ void UcxExchangeServer::onSendsCompleted() {
   this->sequenceNumber_++;
   metaContext_.reset();
   dataContext_.reset();
-  {
+  if (acknowledgingClose_) {
+    prepareCloseAck();
+  } else {
     std::lock_guard<std::mutex> lock(dataMutex_);
     dataPtr_.reset(); // release memory.
     dataNumRows_ = 0;
+    setState(ServerState::ReadyToTransfer);
   }
-  setState(ServerState::ReadyToTransfer);
   communicator_->addToWorkQueue(getSelfPtr());
 }
 
+bool UcxExchangeServer::isEndpointAlive() const {
+  return endpointRef_ != nullptr && endpointRef_->endpoint_ != nullptr &&
+      endpointRef_->endpoint_->isAlive();
+}
+
 void UcxExchangeServer::onSendFailed(ucs_status_t status) {
-  const bool endpointAlive = endpointRef_ != nullptr &&
-      endpointRef_->endpoint_ != nullptr && endpointRef_->endpoint_->isAlive();
+  const bool endpointAlive = isEndpointAlive();
   const auto cause = classifySendFailure(
       closed_.load(std::memory_order_acquire) ||
           released_.load(std::memory_order_acquire),

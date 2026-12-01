@@ -44,7 +44,9 @@ struct ReaderStep {
     kChunk,
     /// No more chunks follow. 'outcome' says how the channel ended.
     kEnd,
-    /// The reader must finish without sending anything.
+    /// The destination was Released without an error. A remote reader
+    /// acknowledges the consumer's close with a clean end message; an
+    /// intra-node reader finishes without publishing anything.
     kStop,
   };
 
