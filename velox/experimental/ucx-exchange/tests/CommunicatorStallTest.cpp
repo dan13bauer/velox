@@ -161,17 +161,17 @@ std::shared_ptr<SelfRequeueingElement> startSpinningElement(
 
 class CommunicatorStallTest : public UcxExchangeTestBase {};
 
-// Without a self-requeueing element, a posted action runs. This is the control
-// case for the tests below, with their bound: a loop that starves posted
-// actions never runs them, so the 2 s wait separates it from a working loop,
-// even on a loaded runner, and a tighter bound would separate nothing more.
+// Without a self-requeueing element, a posted action runs promptly. This is the
+// control case for the tests below. The 1 s bound separates a working loop from
+// one that delays each posted action. It stays loose, so that a loaded runner
+// does not fail the test.
 TEST_F(CommunicatorStallTest, postedActionRunsPromptlyWhenIdle) {
   auto communicator = Communicator::getInstance();
   auto latency =
       postedActionLatency(*communicator, std::chrono::milliseconds(2'000));
-  ASSERT_TRUE(latency.has_value());
-  LOG(INFO) << "Posted action latency while idle: " << latency->count()
-            << " ms";
+  ASSERT_TRUE(latency.has_value()) << "A posted action did not run within 2 s";
+  EXPECT_LT(latency->count(), 1'000)
+      << "A posted action on an idle loop took " << latency->count() << " ms";
 }
 
 // While an element requeues itself on every process(), a posted action must

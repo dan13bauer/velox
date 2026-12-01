@@ -1635,6 +1635,7 @@ TEST_F(UcxExchangeFocusedTest, endpointCloseAfterCleanEndKeepsCleanEnd) {
       /*numDestinations=*/1,
       /*numDrivers=*/1);
   SCOPE_EXIT {
+    task->requestAbort().wait();
     queueManager()->removeTask(taskId);
   };
   queueManager()->enqueue(taskId, 0, makePackedColumns(100), /*numRows=*/100);
@@ -1670,6 +1671,9 @@ TEST_F(UcxExchangeFocusedTest, endpointCloseAfterCleanEndKeepsCleanEnd) {
       },
       std::chrono::milliseconds(10'000)));
 
+  // The source usually unregisters from the endpoint before the close, so the
+  // test mainly covers the producer side seeing the consumer's endpoint close
+  // after the end.
   ASSERT_TRUE(runOnCommunicator([&endpoint] {
     Communicator::getInstance()->deferEndpointCleanup(endpoint);
   }));
@@ -2823,7 +2827,9 @@ TEST_F(UcxExchangeFocusedTest, sourceTaskAbortDoesNotCrashOrHang) {
   sourceMock->requestStop();
   sourceMock->joinThreads();
 
-  // Bound as a reader, so that the test sees when the server unbinds.
+  // Bound as a reader, so that the test sees when the server unbinds. This
+  // extra reader holds the Removed output queue on purpose, so that the test
+  // can count the readers still bound after the removal.
   auto outputQueue =
       queueManager()->bindReader(srcTaskId, 0, /*onReleased=*/nullptr);
   srcTask->requestAbort();
@@ -2890,9 +2896,9 @@ TEST_F(UcxExchangeFocusedTest, terminalMetadataWaitsForRemoteReceive) {
 }
 
 // An endpoint closed locally, with no close callback to tell its servers,
-// cancels the pending end send. The endpoint is no longer alive, so the server
-// reports its consumer gone: the destination is Released, and the producer
-// finishes rather than fails.
+// completes the pending end send with an error. The endpoint is no longer
+// alive, so the server reports its consumer gone: the destination is Released,
+// and the producer finishes rather than fails.
 TEST_F(
     UcxExchangeFocusedTest,
     terminalMetadataLocalEndpointCloseReleasesDestination) {
@@ -3269,11 +3275,10 @@ TEST_F(UcxExchangeFocusedTest, terminalMetadataCallbackStaysWithOriginalTask) {
 }
 
 // A consumer that goes away while the end send is unmatched Releases the
-// destination. The output queue tells the server, which cancels the send and
-// stops.
-TEST_F(
-    UcxExchangeFocusedTest,
-    terminalMetadataReleasedDestinationCancelsPendingSend) {
+// destination. The output queue tells the server, which stops. The server does
+// not cancel the send, since UCX cannot cancel a send: it stays with the
+// Communicator until UCP completes it.
+TEST_F(UcxExchangeFocusedTest, terminalMetadataReleasedDestinationStopsServer) {
   if (std::getenv("UCX_RNDV_THRESH") == nullptr ||
       std::string_view(std::getenv("UCX_RNDV_THRESH")) != "0") {
     GTEST_SKIP() << "Requires UCX_RNDV_THRESH=0";
