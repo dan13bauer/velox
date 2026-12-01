@@ -39,7 +39,8 @@ class UcxExchangeServer
     : public CommElement,
       public std::enable_shared_from_this<UcxExchangeServer> {
  public:
-  // Public for logging and the VELOX_DEFINE_EMBEDDED_ENUM_NAME names map.
+  // Public for logging, the VELOX_DEFINE_EMBEDDED_ENUM_NAME names map and
+  // tests, which check getState().
   enum class ServerState : uint32_t {
     Created,
     ReadyToTransfer,
@@ -98,7 +99,8 @@ class UcxExchangeServer
     return isIntraNodeTransfer_;
   }
 
-  /// Returns the state of this server.
+  /// Returns the state of this server. Public for tests, which wait for a
+  /// server to reach a state.
   ServerState getState() const {
     return state_.load(std::memory_order_seq_cst);
   }
