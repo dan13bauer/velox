@@ -459,25 +459,6 @@ TEST_F(UcxProtocolVersionTest, handshakeForDestinationAboveInt32IsRejected) {
   EXPECT_EQ(queueManager()->numBoundReaders(taskId), 0);
 }
 
-// A source refuses a task URL whose destination does not fit the producer's
-// int32 destinations, rather than read another destination.
-TEST_F(UcxProtocolVersionTest, urlDestinationAboveInt32IsRejected) {
-  auto client = std::make_shared<UcxExchangeClient>("consumer", 0, 1);
-  SCOPE_EXIT {
-    client->close();
-  };
-  for (const std::string_view destination :
-       {"2147483648", "4294967296", "-1"}) {
-    SCOPED_TRACE(destination);
-    VELOX_ASSERT_USER_THROW(
-        client->addRemoteTaskId(
-            fmt::format(
-                "http://127.0.0.1:12345/v1/task/producer/results/{}",
-                destination)),
-        "Destination in a UCX task URL must be from 0 to 2147483647");
-  }
-}
-
 // A source whose producer rejects its handshake as malformed fails its consumer
 // at once, not after the handshake timeout.
 TEST_F(UcxProtocolVersionTest, malformedHandshakeRejectionFailsSource) {

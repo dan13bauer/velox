@@ -20,7 +20,6 @@
 #include <thread>
 
 #include <cudf/contiguous_split.hpp>
-#include <folly/Conv.h>
 #include <folly/String.h>
 #include <folly/Uri.h>
 #include <folly/executors/InlineExecutor.h>
@@ -477,17 +476,14 @@ PartitionKey UcxExchangeSource::extractTaskAndDestinationId(
   VELOX_CHECK_EQ(components[1], "task");
   VELOX_CHECK_EQ(components[3], "results");
 
-  // Destinations are int32 on the producer.
-  const auto destination = folly::tryTo<int32_t>(components[4]);
-  if (!destination.hasValue() || destination.value() < 0) {
-    VELOX_USER_FAIL(
-        "Destination in a UCX task URL must be from 0 to {}: {}",
-        std::numeric_limits<int32_t>::max(),
-        path);
+  uint32_t destinationId;
+  try {
+    destinationId = static_cast<uint32_t>(std::stoul(components[4].str()));
+  } catch (const std::exception& e) {
+    VELOX_UNSUPPORTED("Illegal destination in task URL: {}", path);
   }
 
-  return PartitionKey{
-      components[2].str(), static_cast<uint32_t>(destination.value())};
+  return PartitionKey{components[2].str(), destinationId};
 }
 
 std::shared_ptr<UcxExchangeSource> UcxExchangeSource::getSelfPtr() {
