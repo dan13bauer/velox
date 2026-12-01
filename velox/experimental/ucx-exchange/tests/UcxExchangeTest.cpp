@@ -384,6 +384,53 @@ TEST(UcxExchangeQueueTest, creditWaitersAreFirstInFirstOut) {
   EXPECT_EQ(queue->numWaitersLocked(), 0);
 }
 
+// A waiting source can be woken while another source is at the head, for
+// example by a reschedule that was meant for an earlier head. Asking again
+// must leave it on the wait list once. A second entry would outlive its
+// admission and become the head; releases would then wake a source that no
+// longer waits, and every other source would be refused for good.
+TEST(UcxExchangeQueueTest, creditRetryByWaitingSourceDoesNotDuplicateIt) {
+  auto queue = makeCreditQueue(1, 2 * kPayloadCost);
+  auto holder = std::make_shared<CreditWaiter>();
+  auto first = std::make_shared<CreditWaiter>();
+  auto second = std::make_shared<CreditWaiter>();
+  auto latecomer = std::make_shared<CreditWaiter>();
+  std::lock_guard<std::mutex> l(queue->mutex());
+
+  ASSERT_EQ(
+      queue->tryReserveLocked(2 * kPayloadCost, holder),
+      ReceiveAdmission::kAdmitted);
+  ASSERT_EQ(
+      queue->tryReserveLocked(kPayloadCost, first), ReceiveAdmission::kWaiting);
+  ASSERT_EQ(
+      queue->tryReserveLocked(kPayloadCost, second),
+      ReceiveAdmission::kWaiting);
+  EXPECT_EQ(
+      queue->tryReserveLocked(kPayloadCost, second),
+      ReceiveAdmission::kWaiting);
+  EXPECT_EQ(queue->numWaitersLocked(), 2);
+
+  EXPECT_EQ(queue->releaseLocked(2 * kPayloadCost), first);
+  EXPECT_EQ(
+      queue->tryReserveLocked(kPayloadCost, first),
+      ReceiveAdmission::kAdmitted);
+  EXPECT_EQ(
+      queue->tryReserveLocked(kPayloadCost, second),
+      ReceiveAdmission::kAdmitted);
+  EXPECT_EQ(queue->numWaitersLocked(), 0);
+
+  EXPECT_EQ(queue->releaseLocked(2 * kPayloadCost), nullptr);
+  EXPECT_EQ(
+      queue->tryReserveLocked(kPayloadCost, latecomer),
+      ReceiveAdmission::kAdmitted);
+
+  // A source that waits for a release after an allocation failure is also
+  // listed once.
+  EXPECT_TRUE(queue->waitForReleaseLocked(first));
+  EXPECT_TRUE(queue->waitForReleaseLocked(first));
+  EXPECT_EQ(queue->numWaitersLocked(), 1);
+}
+
 TEST(UcxExchangeQueueTest, creditSkipsDestroyedWaiters) {
   auto queue = makeCreditQueue(1, kPayloadCost);
   auto holder = std::make_shared<CreditWaiter>();

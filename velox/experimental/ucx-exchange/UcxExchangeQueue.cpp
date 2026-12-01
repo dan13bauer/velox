@@ -15,9 +15,21 @@
  */
 #include "velox/experimental/ucx-exchange/UcxExchangeQueue.h"
 
+#include <algorithm>
 #include <limits>
 
 namespace facebook::velox::ucx_exchange {
+namespace {
+
+bool isWaiting(
+    const std::deque<std::weak_ptr<CommElement>>& waiters,
+    const CommElement* source) {
+  return std::any_of(waiters.begin(), waiters.end(), [&](const auto& waiter) {
+    return waiter.lock().get() == source;
+  });
+}
+
+} // namespace
 
 UcxExchangeQueue::UcxExchangeQueue(
     int32_t numberOfConsumers,
@@ -62,7 +74,10 @@ ReceiveAdmission UcxExchangeQueue::tryReserveLocked(
     reservedBytes_ += cost;
     return ReceiveAdmission::kAdmitted;
   }
-  if (!atHead) {
+  // A waiting source can be woken while another one is at the head, and then
+  // asks again. Listing it twice would leave an entry behind after its
+  // admission; that entry would become the head and absorb every wake-up.
+  if (!isWaiting(creditWaiters_, source.get())) {
     creditWaiters_.push_back(source);
   }
   return ReceiveAdmission::kWaiting;
@@ -81,7 +96,9 @@ bool UcxExchangeQueue::waitForReleaseLocked(
   if (reservedBytes_ == 0 && queuedCost_ == 0) {
     return false;
   }
-  creditWaiters_.push_back(source);
+  if (!isWaiting(creditWaiters_, source.get())) {
+    creditWaiters_.push_back(source);
+  }
   return true;
 }
 
