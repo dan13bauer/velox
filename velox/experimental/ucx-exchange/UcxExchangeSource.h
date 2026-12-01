@@ -56,9 +56,10 @@ struct DrainResult {
   /// The chunks that the drain received and dropped.
   int32_t numDroppedChunks;
   /// True if the drain ended with the producer's end message, which
-  /// acknowledges the close. False if the producer rejected the handshake or
-  /// serves the source intra-node, a receive failed, the endpoint closed or the
-  /// drain deadline passed.
+  /// acknowledges the close. False if the handshake send failed, the producer
+  /// rejected the handshake or serves the source intra-node, a receive failed,
+  /// a message could not be decoded, the endpoint closed or the drain deadline
+  /// passed.
   bool acknowledged;
 };
 
@@ -120,16 +121,18 @@ class UcxExchangeSource
 
   /// Closes the source before its stream ended, as when a LIMIT has all the
   /// rows it needs. UcxExchangeClient calls it only for a source whose server
-  /// the exchange queue says to tell. Marks the source closed and requeues it;
-  /// on the Communicator thread, process() then sends the close message at
-  /// once, also during the handshake. A source on the UCX path whose handshake
-  /// was sent then drains its channel: it receives and drops, in sequence
-  /// order, what the producer sent, until the producer's end message
-  /// acknowledges the close, so that no message stays unmatched in either
-  /// worker. The drain also ends when the producer rejects the handshake or
-  /// serves the source intra-node, a receive fails, the endpoint closes or
-  /// CudfConfig::exchangeHandshakeTimeoutMs passed. The source then cleans up.
-  /// An intra-node source cleans up at once. A source that ended after the
+  /// the exchange queue says to tell. Marks the source closed, requeues it and
+  /// returns; on the Communicator thread, process() then sends the close
+  /// message at once, also during the handshake. A source on the UCX path
+  /// whose handshake was sent then drains its channel: it receives and drops,
+  /// in sequence order, what the producer sent, until the producer's end
+  /// message acknowledges the close, so that no message stays unmatched in
+  /// either worker. The drain also ends when the producer rejects the
+  /// handshake or serves the source intra-node, a receive fails, a message
+  /// cannot be decoded, the endpoint closes, or
+  /// CudfConfig::exchangeHandshakeTimeoutMs passed since the drain started,
+  /// also for a source closed during the handshake. The source then cleans
+  /// up. An intra-node source cleans up at once. A source that ended after the
   /// exchange queue decided sends the close too, also when it cleaned up
   /// before this call, and does not drain. A source that has not connected yet
   /// connects to send only the close message. Safe to call from any thread.

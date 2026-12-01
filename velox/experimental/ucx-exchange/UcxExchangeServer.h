@@ -133,11 +133,15 @@ class UcxExchangeServer
   // Returns true if the endpoint to the consumer is open.
   bool isEndpointAlive() const;
 
-  // Acts once on the Release of the destination. On the UCX path with a live
-  // endpoint, the server sends the end message, after the sends in flight
-  // completed; after a consumer's close, that end message acknowledges it.
-  // Otherwise the server closes. Returns false if the server closed. Called by
-  // process() with no lock held.
+  // Acts once on the Release of the destination: by the consumer's close, a
+  // lost handshake response, the deletion of its results, or an error. On the
+  // UCX path with a live endpoint, the server lets the sends in flight
+  // complete, and then sends the end message with the outcome that the output
+  // queue decided. After a consumer's close, that end message acknowledges
+  // the close, and the consumer drains its channel up to it. An intra-node
+  // server, a server that is Done, and one whose endpoint is not alive close
+  // at once. Returns false if the server closed. Called by process() with no
+  // lock held.
   bool onDestinationReleased();
 
   // Frees the chunk taken but not sent, and makes the end message the next
@@ -191,10 +195,10 @@ class UcxExchangeServer
   // later is dropped; close() leaves the sends in flight to complete.
   std::atomic<bool> released_{false};
 
-  // True once process() acted on 'released_' by acknowledging the close: the
-  // end message is the next send, or follows the sends in flight. A second
-  // Release or close message changes nothing. Touched on the Communicator
-  // thread only.
+  // True once process() acted on 'released_' by preparing the end message,
+  // which acknowledges a consumer's close or carries the error of the Release:
+  // it is the next send, or follows the sends in flight. A second Release or
+  // close message changes nothing. Touched on the Communicator thread only.
   bool acknowledgingClose_{false};
 
   // The current sends: the metadata or end message, and the chunk's data. A

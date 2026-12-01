@@ -264,10 +264,8 @@ void UcxExchangeServer::process() {
 }
 
 bool UcxExchangeServer::onDestinationReleased() {
-  // The destination's consumer closed, its output was deleted, or the
-  // producer released it with an error. A server that is done, or whose
-  // consumer cannot receive an end message, closes. An intra-node source reads
-  // nothing after its close.
+  // An intra-node source reads nothing after its close, and a closed endpoint
+  // cannot carry an end message.
   if (isIntraNodeTransfer_ || getState() == ServerState::Done ||
       !isEndpointAlive()) {
     setState(ServerState::Done);
